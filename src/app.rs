@@ -23,6 +23,7 @@ enum SettingsTab {
 
 pub struct MailApp {
     updater: updater::Updater,
+    update_token: String,
     settings: Option<Settings>,
     edit: Settings,
     password: String,
@@ -107,6 +108,7 @@ impl MailApp {
         let startup_state = startup::is_enabled();
         let mut app = Self {
             updater: updater::Updater::default(),
+            update_token: String::new(),
             edit: settings.clone().unwrap_or_default(),
             settings_open: settings.is_none(),
             settings_tab: SettingsTab::Account,
@@ -1230,6 +1232,25 @@ impl MailApp {
             &format!("RgMail {}", updater::VERSION),
         );
         ui.label("Tự kiểm tra bản mới từ GitHub Releases sau khi mở ứng dụng và mỗi 6 giờ.");
+        egui::CollapsingHeader::new("Truy cập repository riêng tư").show(ui, |ui| {
+            muted(ui, "Token GitHub chỉ cần quyền Contents: Read cho rampage972/mail. Token được lưu riêng trong Windows Credential Manager.");
+            let label = ui.label("Token cập nhật GitHub");
+            ui.add(egui::TextEdit::singleline(&mut self.update_token).password(true).hint_text("Không nhập mật khẩu email").desired_width(ui.available_width())).labelled_by(label.id);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.preview && !self.updater.busy, egui::Button::new("Lưu token cập nhật")).clicked() {
+                    match updater::save_token(&self.update_token) {
+                        Ok(()) => { self.update_token.zeroize(); self.updater.check(ui.ctx()); },
+                        Err(error) => self.updater.notice = format!("Không lưu được token: {error:#}"),
+                    }
+                }
+                if ui.add_enabled(!self.preview && !self.updater.busy, egui::Button::new("Xoá token cập nhật")).clicked() {
+                    match updater::remove_token() {
+                        Ok(()) => { self.update_token.zeroize(); self.updater.notice = "Đã xoá token cập nhật".into(); },
+                        Err(error) => self.updater.notice = format!("Không xoá được token: {error:#}"),
+                    }
+                }
+            });
+        });
         if !self.updater.notice.is_empty() {
             muted(ui, &self.updater.notice);
         }
@@ -1923,6 +1944,7 @@ impl eframe::App for MailApp {
 }
 impl Drop for MailApp {
     fn drop(&mut self) {
+        self.update_token.zeroize();
         self.password.zeroize();
     }
 }

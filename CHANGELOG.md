@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Support private GitHub release downloads through the authenticated assets API.
+- Store optional read-only update tokens separately in Windows Credential Manager;
+  show an explicit authentication error instead of incorrectly reporting no update.
+
 ## 0.2.0
 
 - Check GitHub Releases on startup and every six hours, with manual checks in Settings.
