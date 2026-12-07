@@ -249,7 +249,7 @@ try {
         }
         Save-MailWindow $window $Scenario
         if ($Scenario -eq 'inbox') {
-            Click-MailWindow $window 350 230
+            Click-MailControl $window 'Mai Nguyễn; Kế hoạch cho tuần làm việc mới; Chưa đọc'
             Start-Sleep -Seconds 8
             Save-MailWindow $window 'reader'
             Assert-FormattedMail 'reader'
@@ -266,7 +266,7 @@ try {
                 Click-MailControl $window 'Xoá'
                 $null = Find-MailControl $window 'Chọn thư để đọc'
                 Click-MailControl $window 'Thùng rác'
-                Click-MailWindow $window 350 230
+                Click-MailControl $window 'Mai Nguyễn; Kế hoạch cho tuần làm việc mới; Đã đọc'
                 Start-Sleep -Milliseconds 750
                 Save-MailWindow $window 'trash-reader'
                 Assert-FormattedMail 'trash-reader'
@@ -280,7 +280,7 @@ try {
                 $null = Find-MailControl $window 'Không có thư trong danh sách hiện tại'
                 Write-Output 'Delete: move to Trash, cancel permanent delete, confirm permanent delete OK'
                 Click-MailControl $window 'Hộp thư đến (1)'
-                Click-MailWindow $window 350 230
+                Click-MailControl $window 'Đội ngũ sản phẩm; Cập nhật thiết kế — một trải nghiệm email đơn giản hơn; Chưa đọc'
                 Start-Sleep -Milliseconds 750
             }
             Click-MailControl $window 'Cài đặt ứng dụng'
