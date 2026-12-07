@@ -1,0 +1,706 @@
+use crate::config::Settings;
+use anyhow::{bail, Context, Result};
+use imap::types::Flag;
+use mailparse::MailHeaderMap;
+use native_tls::{TlsConnector, TlsStream};
+use std::{
+    net::{TcpStream, ToSocketAddrs},
+    time::Duration,
+};
+use unicode_normalization::UnicodeNormalization;
+
+pub type Session = imap::Session<TlsStream<TcpStream>>;
+pub const PAGE_SIZE: usize = 150;
+const BODY_LIMIT: u32 = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Header {
+    pub uid: u32,
+    pub from: String,
+    pub subject: String,
+    pub date: String,
+    pub unread: bool,
+}
+
+pub struct Snapshot {
+    pub folder: String,
+    pub headers: Vec<Header>,
+    pub unread: usize,
+    pub total: u32,
+    pub validity: u32,
+    pub next_uid: u32,
+    pub unseen_uids: Vec<u32>,
+}
+
+pub struct Body {
+    pub uid: u32,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub date: String,
+    pub text: String,
+    pub html: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+pub struct Attachment {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    /// Exact server mailbox name, kept separate from its decoded display name.
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    pub parent: Option<String>,
+    pub selectable: bool,
+    pub trash: bool,
+}
+
+impl Folder {
+    pub fn inbox() -> Self {
+        Self {
+            path: "INBOX".into(),
+            name: "Hộp thư đến".into(),
+            depth: 0,
+            parent: None,
+            selectable: true,
+            trash: false,
+        }
+    }
+}
+
+fn folder_parent(path: &str, delimiter: Option<&str>) -> Option<String> {
+    let (parent, _) = path.rsplit_once(delimiter.filter(|d| !d.is_empty())?)?;
+    if parent.is_empty() {
+        None
+    } else if parent.eq_ignore_ascii_case("INBOX") {
+        Some("INBOX".into())
+    } else {
+        Some(parent.into())
+    }
+}
+
+pub fn folders<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+) -> Result<Vec<Folder>> {
+    let names = session.list(Some(""), Some("*"))?;
+    let mut folders: Vec<Folder> = names
+        .iter()
+        .filter(|n| !n.name().is_empty())
+        .map(|name| {
+            let attributes = name.attributes().iter().filter_map(|attribute| match attribute { imap::types::NameAttribute::Custom(value) => Some(value.to_ascii_lowercase()), _ => None }).collect::<Vec<_>>().join(" ");
+            let decoded = decode_folder_name(name.name());
+            let leaf = name
+                .delimiter()
+                .and_then(|d| decoded.rsplit(d).next())
+                .unwrap_or(&decoded);
+            let title = folder_title(name.name(), leaf, &attributes);
+            Folder {
+                path: if name.name().eq_ignore_ascii_case("INBOX") { "INBOX".into() } else { name.name().into() },
+                trash: title == "Thùng rác",
+                name: display_text(&title),
+                parent: folder_parent(name.name(), name.delimiter()),
+                depth: name
+                    .delimiter()
+                    .map(|d| decoded.matches(d).count())
+                    .unwrap_or(0),
+                selectable: !name.attributes().iter().any(|attribute| matches!(attribute, imap::types::NameAttribute::NoSelect) || matches!(attribute, imap::types::NameAttribute::Custom(value) if value.eq_ignore_ascii_case("\\Noselect"))),
+            }
+        })
+        .collect();
+    // LIST may omit non-selectable ancestors. Keep their exact wire paths so
+    // the tree also works with '.', '/' and server-specific delimiters.
+    for name in names.iter() {
+        let Some(delimiter) = name.delimiter().filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let mut path = name.name();
+        while let Some((parent, _)) = path.rsplit_once(delimiter) {
+            if parent.is_empty() {
+                break;
+            }
+            if !folders.iter().any(|f| {
+                f.path == parent || (f.path == "INBOX" && parent.eq_ignore_ascii_case("INBOX"))
+            }) {
+                folders.push(Folder {
+                    path: parent.into(),
+                    name: display_text(&decode_folder_name(
+                        parent.rsplit(delimiter).next().unwrap_or(parent),
+                    )),
+                    depth: parent.matches(delimiter).count(),
+                    parent: folder_parent(parent, Some(delimiter)),
+                    selectable: false,
+                    trash: false,
+                });
+            }
+            path = parent;
+        }
+    }
+    if !folders.iter().any(|f| f.path.eq_ignore_ascii_case("INBOX")) {
+        folders.push(Folder::inbox());
+    }
+    folders.sort_by(|a, b| {
+        let rank = |f: &Folder| {
+            if f.path.eq_ignore_ascii_case("INBOX") {
+                0
+            } else {
+                1
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    folders.dedup_by(|a, b| a.path == b.path);
+    Ok(folders)
+}
+
+fn folder_title(path: &str, leaf: &str, flags: &str) -> String {
+    if path.eq_ignore_ascii_case("INBOX") {
+        return "Hộp thư đến".into();
+    }
+    let lower = leaf.to_lowercase();
+    if flags.contains("\\sent") || ["sent", "sent items", "sent messages"].contains(&lower.as_str())
+    {
+        "Đã gửi".into()
+    } else if flags.contains("\\drafts") || ["drafts", "draft"].contains(&lower.as_str()) {
+        "Thư nháp".into()
+    } else if flags.contains("\\trash")
+        || ["trash", "deleted items", "deleted messages"].contains(&lower.as_str())
+    {
+        "Thùng rác".into()
+    } else if flags.contains("\\junk") || ["junk", "junk e-mail", "spam"].contains(&lower.as_str())
+    {
+        "Thư rác".into()
+    } else if flags.contains("\\archive") || ["archive", "archives"].contains(&lower.as_str()) {
+        "Lưu trữ".into()
+    } else {
+        leaf.into()
+    }
+}
+
+pub fn decode_folder_name(raw: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut result = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find('&') {
+        result.push_str(&rest[..start]);
+        let encoded = &rest[start + 1..];
+        let Some(end) = encoded.find('-') else {
+            result.push_str(&rest[start..]);
+            return display_text(&result);
+        };
+        if end == 0 {
+            result.push('&');
+        } else {
+            let mut b64 = encoded[..end].replace(',', "/");
+            while !b64.len().is_multiple_of(4) {
+                b64.push('=');
+            }
+            let decoded = STANDARD
+                .decode(b64)
+                .ok()
+                .filter(|b| b.len().is_multiple_of(2))
+                .and_then(|bytes| {
+                    let units: Vec<u16> = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                        .collect();
+                    String::from_utf16(&units).ok()
+                });
+            result.push_str(decoded.as_deref().unwrap_or(&rest[start..start + end + 2]));
+        }
+        rest = &encoded[end + 1..];
+    }
+    result.push_str(rest);
+    display_text(&result)
+}
+
+/// egui does not shape decomposed Vietnamese marks like a browser does.
+/// Normalize display strings without changing server identifiers or file bytes.
+pub fn display_text(value: &str) -> String {
+    value.nfc().collect()
+}
+
+pub fn attachment_filename(value: &str) -> String {
+    let leaf = value.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = display_text(leaf)
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(180)
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches('.');
+    if cleaned.is_empty() {
+        return "attachment.bin".into();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ]
+    .contains(&stem.as_str())
+    {
+        format!("_{cleaned}")
+    } else {
+        cleaned.into()
+    }
+}
+#[derive(Clone, Default)]
+pub struct Draft {
+    pub to: String,
+    pub subject: String,
+    pub text: String,
+}
+
+pub fn connect(settings: &Settings) -> Result<Session> {
+    let host = settings.imap_host.trim();
+    let addresses: Vec<_> = (host, settings.imap_port)
+        .to_socket_addrs()
+        .context("Không phân giải được máy chủ IMAP")?
+        .collect();
+    let mut stream = None;
+    for addr in addresses {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+            stream = Some(s);
+            break;
+        }
+    }
+    let stream = stream.context("Không kết nối được IMAP. Kiểm tra máy chủ, cổng và VPN.")?;
+    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(20)))?;
+    let tls = TlsConnector::new()?
+        .connect(host, stream)
+        .context("Kết nối TLS thất bại. Kiểm tra chứng chỉ máy chủ.")?;
+    let mut client = imap::Client::new(tls);
+    client
+        .read_greeting()
+        .context("Máy chủ không trả lời IMAP")?;
+    let password = settings.password()?;
+    client
+        .login(settings.login(), password.as_str())
+        .map_err(|_| {
+            anyhow::anyhow!("Đăng nhập IMAP thất bại. Kiểm tra tài khoản/mật khẩu và quyền IMAP.")
+        })
+}
+
+pub fn snapshot(session: &mut Session, folder: &str, load_headers: bool) -> Result<Snapshot> {
+    let mailbox = session.select(folder)?;
+    let validity = mailbox
+        .uid_validity
+        .context("Máy chủ không trả UIDVALIDITY")?;
+    let unseen_uids: Vec<_> = session.uid_search("UNSEEN")?.into_iter().collect();
+    let mut headers = Vec::new();
+    if load_headers && mailbox.exists > 0 {
+        let start = mailbox.exists.saturating_sub(PAGE_SIZE as u32 - 1).max(1);
+        let fetched = session.fetch(
+            format!("{start}:*"),
+            "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+        )?;
+        for item in fetched.iter() {
+            let Some(uid) = item.uid else {
+                continue;
+            };
+            let raw = item.header().unwrap_or_default();
+            let (parsed, _) = mailparse::parse_headers(raw)?;
+            headers.push(Header {
+                uid,
+                from: parsed
+                    .get_first_value("From")
+                    .map(|s| display_text(&s))
+                    .unwrap_or_else(|| "Không rõ người gửi".into()),
+                subject: parsed
+                    .get_first_value("Subject")
+                    .map(|s| display_text(&s))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "(Không có tiêu đề)".into()),
+                date: parsed.get_first_value("Date").unwrap_or_default(),
+                unread: !item.flags().contains(&Flag::Seen),
+            });
+        }
+        headers.sort_by_key(|m| std::cmp::Reverse(m.uid));
+    }
+    // UIDNEXT is the watermark, not the number of messages (expunges create gaps).
+    let next_uid = mailbox.uid_next.context("Máy chủ không trả UIDNEXT")?;
+    Ok(Snapshot {
+        folder: folder.into(),
+        unread: unseen_uids.len(),
+        headers,
+        total: mailbox.exists,
+        validity,
+        next_uid,
+        unseen_uids,
+    })
+}
+
+fn verify_mailbox<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    folder: &str,
+    validity: u32,
+) -> Result<()> {
+    if session.select(folder)?.uid_validity != Some(validity) {
+        bail!("Hộp thư đã thay đổi trên máy chủ. Hãy đồng bộ lại trước khi mở thư.");
+    }
+    Ok(())
+}
+
+pub fn mark(
+    session: &mut Session,
+    folder: &str,
+    validity: u32,
+    uid: u32,
+    unread: bool,
+) -> Result<()> {
+    verify_mailbox(session, folder, validity)?;
+    session.uid_store(
+        uid.to_string(),
+        if unread {
+            "-FLAGS.SILENT (\\Seen)"
+        } else {
+            "+FLAGS.SILENT (\\Seen)"
+        },
+    )?;
+    Ok(())
+}
+
+pub fn mark_read<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    folder: &str,
+    validity: u32,
+    selected: Option<&[u32]>,
+) -> Result<usize> {
+    verify_mailbox(session, folder, validity)?;
+    let mut uids: Vec<u32> = match selected {
+        Some(uids) => uids.iter().copied().filter(|uid| *uid > 0).collect(),
+        None => session.uid_search("UNSEEN")?.into_iter().collect(),
+    };
+    uids.sort_unstable();
+    uids.dedup();
+    for batch in uids.chunks(200) {
+        let set = batch
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        session.uid_store(set, "+FLAGS.SILENT (\\Seen)")?;
+    }
+    Ok(uids.len())
+}
+
+/// Move selected messages to Trash, or expunge only those UIDs in Trash.
+/// Never use plain EXPUNGE: it could remove other clients' deleted messages.
+pub fn delete<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    folder: &str,
+    validity: u32,
+    selected: &[u32],
+    trash: Option<&str>,
+) -> Result<usize> {
+    let mut uids: Vec<_> = selected.iter().copied().filter(|uid| *uid > 0).collect();
+    uids.sort_unstable();
+    uids.dedup();
+    if uids.is_empty() {
+        return Ok(0);
+    }
+    verify_mailbox(session, folder, validity)?;
+    let capabilities = session.capabilities()?;
+    let can_move = capabilities.has_str("MOVE");
+    let can_expunge = capabilities.has_str("UIDPLUS");
+    drop(capabilities);
+    let destination = trash.filter(|path| *path != folder);
+    if (!can_move || destination.is_none()) && !can_expunge {
+        bail!("Máy chủ chưa hỗ trợ MOVE hoặc UIDPLUS để xoá riêng các thư đã chọn. Hãy xoá qua webmail.");
+    }
+    for batch in uids.chunks(200) {
+        let set = batch
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Some(destination) = destination {
+            if can_move {
+                session.uid_mv(&set, destination)?;
+                continue;
+            }
+            // imap 2.x quotes MOVE destinations but uid_copy expects the caller
+            // to quote mailbox names, including spaces, quotes and backslashes.
+            if destination.chars().any(|c| c.is_control()) {
+                bail!("Tên Thùng rác không hợp lệ");
+            }
+            let quoted = format!(
+                "\"{}\"",
+                destination.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            session.uid_copy(&set, quoted)?;
+        }
+        session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
+        session.uid_expunge(&set)?;
+    }
+    Ok(uids.len())
+}
+
+pub fn read(session: &mut Session, folder: &str, validity: u32, uid: u32) -> Result<Body> {
+    verify_mailbox(session, folder, validity)?;
+    {
+        let sizes = session.uid_fetch(uid.to_string(), "RFC822.SIZE")?;
+        let item = sizes
+            .iter()
+            .find(|f| f.uid == Some(uid))
+            .context("Thư đã bị xóa hoặc di chuyển")?;
+        if item.size.unwrap_or(BODY_LIMIT + 1) > BODY_LIMIT {
+            bail!("Thư lớn hơn 8 MB. Vui lòng mở qua webmail.");
+        }
+    }
+    let body = {
+        let messages = session.uid_fetch(uid.to_string(), "BODY.PEEK[]")?;
+        let item = messages
+            .iter()
+            .find(|f| f.uid == Some(uid))
+            .context("Không tìm thấy thư")?;
+        let raw = item.body().context("Máy chủ không trả nội dung thư")?;
+        parse_body(uid, raw)?
+    };
+    session.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Seen)")?;
+    Ok(body)
+}
+
+fn extract_parts(
+    mail: &mailparse::ParsedMail<'_>,
+    plain: &mut Vec<String>,
+    html: &mut Vec<String>,
+    attachments: &mut Vec<Attachment>,
+    inline: &mut Vec<(String, String)>,
+) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let disposition = mail.get_content_disposition();
+    if ["image/png", "image/jpeg", "image/gif", "image/webp"]
+        .contains(&mail.ctype.mimetype.as_str())
+        && disposition.disposition != mailparse::DispositionType::Attachment
+    {
+        if let Some(id) = mail.headers.get_first_value("Content-ID") {
+            if let Ok(bytes) = mail.get_body_raw() {
+                if bytes.len() <= 2 * 1024 * 1024 && inline.len() < 16 {
+                    inline.push((
+                        id.trim()
+                            .trim_start_matches('<')
+                            .trim_end_matches('>')
+                            .into(),
+                        format!(
+                            "data:{};base64,{}",
+                            mail.ctype.mimetype,
+                            STANDARD.encode(bytes)
+                        ),
+                    ));
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let filename = disposition
+        .params
+        .get("filename")
+        .or_else(|| mail.ctype.params.get("name"));
+    if disposition.disposition == mailparse::DispositionType::Attachment || filename.is_some() {
+        let name = filename.cloned().unwrap_or_else(|| "attachment.bin".into());
+        attachments.push(Attachment {
+            name: display_text(&name),
+            data: mail
+                .get_body_raw()
+                .with_context(|| format!("Không giải mã được tệp {name}"))?,
+        });
+        return Ok(());
+    }
+    if mail.subparts.is_empty() {
+        if let Ok(text) = mail.get_body() {
+            match mail.ctype.mimetype.as_str() {
+                "text/plain" => plain.push(text),
+                "text/html" => html.push(text),
+                _ => {}
+            }
+        }
+    } else {
+        for part in &mail.subparts {
+            extract_parts(part, plain, html, attachments, inline)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_body(uid: u32, raw: &[u8]) -> Result<Body> {
+    let parsed = mailparse::parse_mail(raw).context("Không đọc được định dạng MIME")?;
+    let (mut plain, mut html, mut attachments) = (Vec::new(), Vec::new(), Vec::new());
+    let mut inline = Vec::new();
+    extract_parts(
+        &parsed,
+        &mut plain,
+        &mut html,
+        &mut attachments,
+        &mut inline,
+    )?;
+    let html = if html.is_empty() {
+        None
+    } else {
+        let mut source = html.join("\n");
+        for (id, data) in inline {
+            source = source.replace(&format!("cid:{id}"), &data);
+        }
+        Some(crate::html_mail::sanitize(&source))
+    };
+    let text = if !plain.is_empty() {
+        plain.join("\n\n")
+    } else if let Some(html) = &html {
+        html2text::from_read(html.as_bytes(), 100)
+            .unwrap_or_else(|_| "Không chuyển đổi được nội dung HTML.".into())
+    } else {
+        "Thư không có nội dung văn bản.".into()
+    };
+    Ok(Body {
+        uid,
+        text: display_text(&text),
+        html,
+        attachments,
+        from: display_text(&parsed.headers.get_first_value("From").unwrap_or_default()),
+        to: display_text(&parsed.headers.get_first_value("To").unwrap_or_default()),
+        subject: parsed
+            .headers
+            .get_first_value("Subject")
+            .map(|s| display_text(&s))
+            .unwrap_or_else(|| "(Không có tiêu đề)".into()),
+        date: parsed.headers.get_first_value("Date").unwrap_or_default(),
+    })
+}
+
+pub fn send(settings: &Settings, draft: &Draft) -> Result<()> {
+    use lettre::{transport::smtp::authentication::Credentials, Message, SmtpTransport, Transport};
+    if settings.smtp_host.trim().is_empty() {
+        bail!("Thiết lập máy chủ SMTP trước khi gửi thư.");
+    }
+    let mut builder = Message::builder().from(lettre::message::Mailbox::new(
+        (!settings.display_name.is_empty()).then(|| settings.display_name.clone()),
+        settings.email.parse()?,
+    ));
+    let mut count = 0;
+    for address in draft.to.split(';').flat_map(|s| s.split(',')) {
+        if !address.trim().is_empty() {
+            builder = builder.to(address
+                .trim()
+                .parse()
+                .context("Địa chỉ người nhận không hợp lệ")?);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        bail!("Nhập ít nhất một người nhận.");
+    }
+    let message = builder.subject(&draft.subject).body(draft.text.clone())?;
+    let password = settings.password()?;
+    let transport = if settings.smtp_starttls {
+        SmtpTransport::starttls_relay(settings.smtp_host.trim())?
+    } else {
+        SmtpTransport::relay(settings.smtp_host.trim())?
+    }
+    .port(settings.smtp_port)
+    .timeout(Some(Duration::from_secs(25)))
+    .credentials(Credentials::new(
+        settings.login().into(),
+        password.to_string(),
+    ))
+    .build();
+    transport
+        .send(&message)
+        .context("Gửi SMTP thất bại; kiểm tra SMTP hoặc liên hệ quản trị mail")?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "mail_protocol_tests.rs"]
+mod protocol_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn vietnamese_display_text_is_composed_without_changing_identifiers() {
+        use unicode_normalization::UnicodeNormalization;
+        let original = "Hộp thư đi — Nguyễn Công Lý";
+        let decomposed: String = original.nfd().collect();
+        assert_ne!(decomposed, original);
+        assert_eq!(display_text(&decomposed), original);
+        let raw =
+            format!("From: {decomposed} <sender@example.com>\r\nSubject: {decomposed}\r\n\r\nBody");
+        let body = parse_body(1, raw.as_bytes()).unwrap();
+        assert_eq!(body.subject, original);
+        assert!(body.from.starts_with(original));
+    }
+
+    #[test]
+    fn attachment_names_cannot_escape_save_location_or_use_windows_device_names() {
+        assert_eq!(attachment_filename("../../secret.xlsx"), "secret.xlsx");
+        assert_eq!(attachment_filename("C:\\folder\\CON.txt"), "_CON.txt");
+        assert_eq!(attachment_filename("NUL"), "_NUL");
+        assert_eq!(attachment_filename(".."), "attachment.bin");
+        assert_eq!(attachment_filename("report:2026?.csv"), "report_2026_.csv");
+    }
+
+    #[test]
+    fn attachments_preserve_binary_bytes_and_duplicate_filenames() {
+        let raw = concat!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
+            "--x\r\nContent-Type: text/plain\r\n\r\nBody\r\n",
+            "--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=data.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAAH+/w==\r\n",
+            "--x\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=data.bin\r\nContent-ID: <picture>\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--x--\r\n");
+        let body = parse_body(1, raw.as_bytes()).unwrap();
+        assert_eq!(body.attachments.len(), 2);
+        assert_eq!(body.attachments[0].data, [0, 1, 254, 255]);
+        assert_eq!(body.attachments[1].data, b"hello");
+        assert_eq!(body.attachments[0].name, body.attachments[1].name);
+    }
+    #[test]
+    fn decodes_vietnamese_and_does_not_display_attachment_as_body() {
+        let raw = concat!("From: sender@example.com\r\nSubject: =?UTF-8?B?WGluIGNow6Bv?=\r\n",
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
+            "--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n",
+            "--x\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=secret.txt\r\n\r\nSECRET\r\n--x--\r\n");
+        let body = parse_body(42, raw.as_bytes()).unwrap();
+        assert_eq!(body.subject, "Xin chào");
+        assert!(body.text.contains("Hello"));
+        assert!(!body.text.contains("SECRET"));
+        assert_eq!(body.attachments[0].name, "secret.txt");
+        assert_eq!(body.attachments[0].data, b"SECRET");
+    }
+    #[test]
+    fn html_is_converted_to_text() {
+        let body = parse_body(
+            1,
+            b"Content-Type: text/html\r\n\r\n<p>Hello <b>team</b></p>",
+        )
+        .unwrap();
+        assert!(body.text.contains("team"));
+        assert!(!body.text.contains("<p>"));
+        assert!(body.html.as_ref().unwrap().contains("<b>team</b>"));
+    }
+
+    #[test]
+    fn keeps_html_alternative_and_inline_cid_image_with_filename() {
+        let raw = concat!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
+            "--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlain fallback\r\n",
+            "--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p style=\"color:red\">Formatted</p><img src=\"cid:logo\">\r\n",
+            "--x\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--x--\r\n");
+        let body = parse_body(1, raw.as_bytes()).unwrap();
+        assert!(body.text.contains("Plain fallback"));
+        let html = body.html.unwrap();
+        assert!(html.contains("color:red"));
+        assert!(html.contains("data:image/png;base64,aGVsbG8="));
+        assert!(!html.contains("cid:logo"));
+        assert!(body.attachments.is_empty());
+    }
+}

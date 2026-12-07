@@ -1,0 +1,75 @@
+name: Windows release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+      - name: Select release version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo version' }
+          $version = $metadata.packages[0].version
+          $tag = "v$version"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          $release = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $draft = ($release | ConvertFrom-Json).isDraft
+            "publish=$($draft.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+            "draft_exists=$($draft.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          } else { "publish=true" >> $env:GITHUB_OUTPUT; "draft_exists=false" >> $env:GITHUB_OUTPUT }
+          exit 0
+      - name: Verify source
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { throw 'Formatting failed' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+          cargo clippy --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
+      - name: Build Windows x64 executable and checksum
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rgmail.exe -Destination release/rgmail-windows-x86_64.exe
+          $hash = (Get-FileHash release/rgmail-windows-x86_64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  rgmail-windows-x86_64.exe" | Set-Content release/rgmail-windows-x86_64.exe.sha256 -Encoding ascii
+      - name: Publish complete release
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          DRAFT_EXISTS: ${{ steps.version.outputs.draft_exists }}
+        run: |
+          if ($env:DRAFT_EXISTS -eq 'true') {
+            gh release upload $env:RELEASE_TAG release/rgmail-windows-x86_64.exe release/rgmail-windows-x86_64.exe.sha256 --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $env:RELEASE_TAG release/rgmail-windows-x86_64.exe release/rgmail-windows-x86_64.exe.sha256 --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "RgMail $env:RELEASE_TAG" --generate-notes --draft
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed' }
+          gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

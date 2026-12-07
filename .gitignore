@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.log
+.env
+.env.*
+settings.json
+*.update-error.txt
+.rgmail-update-*.exe
+*.previous.exe

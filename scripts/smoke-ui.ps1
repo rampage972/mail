@@ -1,0 +1,313 @@
+﻿param([string]$Executable = '', [string]$Scenario = 'inbox', [switch]$FeatureChecks)
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+if (-not $Executable) { $Executable = Join-Path $projectRoot 'target\release\rgmail.exe' }
+if (Get-CimInstance Win32_Process -Filter "name = 'rgmail.exe'" | Where-Object { $_.CommandLine -match '--preview' }) { throw 'Close the existing RgMail preview before running the UI smoke check.' }
+$outputDir = Join-Path $projectRoot 'target\ui-smoke'
+New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+using System.Text;
+public static class RgMailProbe {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int width, int height, bool repaint);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    public delegate bool EnumProc(IntPtr h, IntPtr data);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr data);
+    [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] public static extern IntPtr ReadText(IntPtr h, uint msg, IntPtr w, StringBuilder text);
+    [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] public static extern IntPtr WriteText(IntPtr h, uint msg, IntPtr w, string text);
+    public static bool SetSavePath(IntPtr dialog, string path) {
+        var found=IntPtr.Zero;
+        EnumChildWindows(dialog,(h,data)=>{
+            var cls=new StringBuilder(256); GetClassName(h,cls,256);
+            if(cls.ToString()=="Edit") {
+                var value=new StringBuilder(512); ReadText(h,0x000D,(IntPtr)512,value);
+                if(value.ToString()=="Ke-hoach.csv") { found=h; return false; }
+            }
+            return true;
+        },IntPtr.Zero);
+        if(found==IntPtr.Zero) return false;
+        WriteText(found,0x000C,IntPtr.Zero,path);
+        return true;
+    }
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    public static string[] InspectChildren(IntPtr parent) {
+        var rows = new List<string>();
+        EnumChildWindows(parent, (h, data) => {
+            var cls=new StringBuilder(512); GetClassName(h,cls,512);
+            Rect r; GetWindowRect(h,out r);
+            rows.Add(h + " class=" + cls + " visible=" + IsWindowVisible(h) + " rect=" + r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom);
+            return true;
+        }, IntPtr.Zero);
+        return rows.ToArray();
+    }
+    public static IntPtr FindDialog(uint processId) {
+        var found=IntPtr.Zero;
+        EnumWindows((h,data)=>{
+            uint owner; GetWindowThreadProcessId(h,out owner);
+            var cls=new StringBuilder(512); GetClassName(h,cls,512);
+            if(owner==processId && cls.ToString()=="#32770" && IsWindowVisible(h)) { found=h; return false; }
+            return true;
+        },IntPtr.Zero);
+        return found;
+    }
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr data);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint owner);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder text, int n);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder text, int n);
+    public static string[] Inspect(uint processId) {
+        var rows = new List<string>();
+        EnumWindows((h, data) => {
+            uint owner; GetWindowThreadProcessId(h, out owner);
+            if(owner == processId) {
+                var title=new StringBuilder(512); var cls=new StringBuilder(512);
+                GetWindowText(h,title,512); GetClassName(h,cls,512);
+                rows.Add(h + " title=" + title + " class=" + cls + " minimized=" + IsIconic(h));
+            }
+            return true;
+        }, IntPtr.Zero);
+        return rows.ToArray();
+    }
+    public static IntPtr FindContentWindow(uint processId) {
+        var found = IntPtr.Zero;
+        EnumWindows((h, data) => {
+            uint owner; GetWindowThreadProcessId(h, out owner);
+            if(owner == processId) {
+                var title=new StringBuilder(512); GetWindowText(h,title,512);
+                if(title.ToString() == "RgMail Preview") { found=h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+function Click-MailWindow([IntPtr]$Handle, [int]$X, [int]$Y) {
+    if ([RgMailProbe]::GetForegroundWindow() -ne $Handle) { throw 'Preview lost focus; input check cancelled.' }
+    $point = New-Object RgMailProbe+Point
+    $point.X = $X; $point.Y = $Y
+    [RgMailProbe]::ClientToScreen($Handle, [ref]$point) | Out-Null
+    [RgMailProbe]::SetCursorPos($point.X, $point.Y) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [RgMailProbe]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
+    [RgMailProbe]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 350
+}
+function Find-MailControl([IntPtr]$Handle, [string]$Name) {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+    for ($queryAttempt = 0; $queryAttempt -lt 20; $queryAttempt++) {
+        $element = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        if ($element -and -not $element.Current.IsOffscreen) { return $element }
+        Start-Sleep -Milliseconds 150
+    }
+    throw "Visible control not found: $Name"
+}
+function Click-MailControl([IntPtr]$Handle, [string]$Name) {
+    $element = Find-MailControl $Handle $Name
+    $bounds = $element.Current.BoundingRectangle
+    $origin = New-Object RgMailProbe+Point
+    [RgMailProbe]::ClientToScreen($Handle, [ref]$origin) | Out-Null
+    Click-MailWindow $Handle ([int]($bounds.X + $bounds.Width/2 - $origin.X)) ([int]($bounds.Y + $bounds.Height/2 - $origin.Y))
+}
+function Save-PreviewAttachment([IntPtr]$Handle, [int]$ProcessId) {
+    $savePath = Join-Path $outputDir ("attachment-" + [Guid]::NewGuid().ToString('N') + '.csv')
+    Click-MailControl $Handle 'Tải xuống'
+    $dialog = [IntPtr]::Zero
+    for ($dialogAttempt = 0; $dialogAttempt -lt 40; $dialogAttempt++) {
+        $dialog = [RgMailProbe]::FindDialog($ProcessId)
+        if ($dialog -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    if ($dialog -eq [IntPtr]::Zero) { throw 'Save attachment dialog did not open.' }
+    $filenameSet = $false
+    for ($editorAttempt = 0; $editorAttempt -lt 30 -and -not $filenameSet; $editorAttempt++) {
+        $filenameSet = [RgMailProbe]::SetSavePath($dialog, $savePath)
+        if (-not $filenameSet) { Start-Sleep -Milliseconds 150 }
+    }
+    if (-not $filenameSet) { throw 'Save dialog filename editor was not found.' }
+    [RgMailProbe]::PostMessage($dialog, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
+    $expected = "Công việc,Thời gian`r`nHọp nhóm,09:00`r`n"
+    $savedExactly = $false
+    for ($saveAttempt = 0; $saveAttempt -lt 50 -and -not $savedExactly; $saveAttempt++) {
+        if (Test-Path -LiteralPath $savePath) {
+            try { $savedExactly = [System.IO.File]::ReadAllText($savePath) -ceq $expected } catch { }
+        }
+        if (-not $savedExactly) { Start-Sleep -Milliseconds 100 }
+    }
+    if (-not $savedExactly) { throw 'The attachment was not saved with its exact original bytes.' }
+    Write-Output 'Attachment Save As: exact preview bytes saved OK'
+    [RgMailProbe]::SetForegroundWindow($Handle) | Out-Null
+}
+function Test-FolderTree([IntPtr]$Handle) {
+    $null = Find-MailControl $Handle '2026'
+    $parent = Find-MailControl $Handle 'Dự án'
+    $bounds = $parent.Current.BoundingRectangle
+    $origin = New-Object RgMailProbe+Point
+    [RgMailProbe]::ClientToScreen($Handle, [ref]$origin) | Out-Null
+    $arrowX = [int]($bounds.Left - 9 - $origin.X)
+    $arrowY = [int]($bounds.Y + $bounds.Height/2 - $origin.Y)
+    Click-MailWindow $Handle $arrowX $arrowY
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, '2026')
+    $child = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($child -and -not $child.Current.IsOffscreen) { throw 'Collapsed folder branch still shows its child.' }
+    Click-MailWindow $Handle $arrowX $arrowY
+    $null = Find-MailControl $Handle '2026'
+    Write-Output 'Folder tree: collapse and expand OK'
+}
+function Save-MailWindow([IntPtr]$Handle, [string]$Name) {
+    $rect = New-Object RgMailProbe+Rect
+    [RgMailProbe]::GetWindowRect($Handle, [ref]$rect) | Out-Null
+    $bitmap = New-Object System.Drawing.Bitmap(($rect.Right-$rect.Left), ($rect.Bottom-$rect.Top))
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+        $bitmap.Save((Join-Path $outputDir "$Name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+        Write-Output "$Name screenshot: $($bitmap.Width)x$($bitmap.Height)"
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+function Assert-FormattedMail([string]$Name, [int]$ContentLeft = 550) {
+    # The preview HTML contains a red heading. Its pixels prove that HTML was
+    # rendered, rather than just checking that an empty WebView HWND exists.
+    $bitmap = [System.Drawing.Bitmap]::FromFile((Join-Path $outputDir "$Name.png"))
+    try {
+        $redPixels = 0
+        for ($scanY = 200; $scanY -lt ($bitmap.Height - 50); $scanY += 2) {
+            for ($scanX = $ContentLeft; $scanX -lt ($bitmap.Width - 20); $scanX += 2) {
+                $pixel = $bitmap.GetPixel($scanX, $scanY)
+                if ($pixel.R -gt 130 -and $pixel.G -lt 80 -and $pixel.B -lt 80) { $redPixels++ }
+            }
+        }
+        if ($redPixels -lt 40) { throw "Formatted HTML was not rendered in $Name ($redPixels red pixels)." }
+        Write-Output "${Name}: formatted HTML visible OK"
+    } finally { $bitmap.Dispose() }
+}
+$arguments = switch ($Scenario) {
+    'empty' { @('--preview-empty') }
+    'error' { @('--preview-error') }
+    'background' { @('--preview', '--background') }
+    default { @('--preview') }
+}
+# This is an interactive UI preview. Starting a GUI with SW_HIDE can suppress
+# its first show command and invalidate repaint/close checks in the harness.
+$cursorBefore = New-Object RgMailProbe+Point
+[RgMailProbe]::GetCursorPos([ref]$cursorBefore) | Out-Null
+$appProcess = Start-Process -FilePath $Executable -ArgumentList $arguments -WindowStyle Normal -PassThru -RedirectStandardError (Join-Path $outputDir "$Scenario.log")
+$failure = $null
+try {
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        $appProcess.Refresh()
+        if ($appProcess.HasExited) { throw "RgMail exited with code $($appProcess.ExitCode)" }
+        if ([RgMailProbe]::FindContentWindow($appProcess.Id) -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    $window = [RgMailProbe]::FindContentWindow($appProcess.Id)
+    if ($window -eq 0) { throw 'No RgMail window found.' }
+    # Debug builds also have a console and may not support WaitForInputIdle.
+    try { $appProcess.WaitForInputIdle(10000) | Out-Null } catch { }
+    Start-Sleep -Seconds 2
+    $appProcess.Refresh()
+    $window = [RgMailProbe]::FindContentWindow($appProcess.Id)
+    if ($window -eq 0) { throw 'No settled RgMail window found.' }
+    if ($Scenario -eq 'background') {
+        for ($attempt = 0; $attempt -lt 20 -and -not [RgMailProbe]::IsIconic($window); $attempt++) { Start-Sleep -Milliseconds 250 }
+        if (-not [RgMailProbe]::IsIconic($window)) {
+            Get-CimInstance Win32_Process -Filter "ProcessId = $($appProcess.Id)" | Select-Object CommandLine | Format-List
+            [RgMailProbe]::Inspect($appProcess.Id) | Write-Output
+            throw 'Background startup did not minimize the window.'
+        }
+        Write-Output 'Background startup: minimized OK'
+    } else {
+        [RgMailProbe]::ShowWindow($window, 9) | Out-Null
+        [RgMailProbe]::SetForegroundWindow($window) | Out-Null
+        if ([RgMailProbe]::GetForegroundWindow() -ne $window) { [RgMailProbe]::SwitchToThisWindow($window, $true) }
+        [RgMailProbe]::MoveWindow($window, 50, 50, 1196, 799, $true) | Out-Null
+        Start-Sleep -Seconds 1
+        if ([RgMailProbe]::GetForegroundWindow() -ne $window) {
+            $foreground=[RgMailProbe]::GetForegroundWindow(); $owner=[uint32]0
+            [RgMailProbe]::GetWindowThreadProcessId($foreground,[ref]$owner) | Out-Null
+            Write-Output "Preview target=$window process=$($appProcess.Id); foreground=$foreground owner=$owner"
+            [RgMailProbe]::Inspect($appProcess.Id) | Write-Output
+            throw 'Preview is not foreground; screen capture cancelled.'
+        }
+        Save-MailWindow $window $Scenario
+        if ($Scenario -eq 'inbox') {
+            Click-MailWindow $window 350 230
+            Start-Sleep -Seconds 8
+            Save-MailWindow $window 'reader'
+            Assert-FormattedMail 'reader'
+            Click-MailControl $window 'Văn bản'
+            Save-MailWindow $window 'plain'
+            if ([RgMailProbe]::InspectChildren($window) -match 'class=WRY_WEBVIEW visible=True') { throw 'HTML viewer still visible in text mode.' }
+            Click-MailControl $window 'Định dạng gốc'
+            Start-Sleep -Milliseconds 750
+            Save-MailWindow $window 'reader-restored'
+            Assert-FormattedMail 'reader-restored'
+            if ($FeatureChecks) {
+                Save-PreviewAttachment $window $appProcess.Id
+                Test-FolderTree $window
+                Click-MailControl $window 'Xoá'
+                $null = Find-MailControl $window 'Chọn thư để đọc'
+                Click-MailControl $window 'Thùng rác'
+                Click-MailWindow $window 350 230
+                Start-Sleep -Milliseconds 750
+                Save-MailWindow $window 'trash-reader'
+                Assert-FormattedMail 'trash-reader'
+                Click-MailControl $window 'Xoá'
+                $null = Find-MailControl $window 'Xoá vĩnh viễn'
+                Save-MailWindow $window 'delete-confirmation'
+                if ([RgMailProbe]::InspectChildren($window) -match 'class=WRY_WEBVIEW visible=True') { throw 'HTML viewer overlaps delete confirmation.' }
+                Click-MailControl $window 'Huỷ'
+                Click-MailControl $window 'Xoá'
+                Click-MailControl $window 'Xoá vĩnh viễn'
+                $null = Find-MailControl $window 'Không có thư trong danh sách hiện tại'
+                Write-Output 'Delete: move to Trash, cancel permanent delete, confirm permanent delete OK'
+                Click-MailControl $window 'Hộp thư đến (1)'
+                Click-MailWindow $window 350 230
+                Start-Sleep -Milliseconds 750
+            }
+            Click-MailControl $window 'Cài đặt ứng dụng'
+            Save-MailWindow $window 'settings'
+            if ([RgMailProbe]::InspectChildren($window) -match 'class=WRY_WEBVIEW visible=True') { throw 'HTML viewer overlaps settings.' }
+            [RgMailProbe]::PostMessage($window, 0x100, [IntPtr]27, [IntPtr]::Zero) | Out-Null
+            [RgMailProbe]::PostMessage($window, 0x101, [IntPtr]27, [IntPtr]::Zero) | Out-Null
+            [RgMailProbe]::MoveWindow($window, 50, 50, 820, 640, $true) | Out-Null
+            Start-Sleep -Milliseconds 500
+            Save-MailWindow $window 'compact'
+            Assert-FormattedMail 'compact' 200
+        }
+    }
+} catch {
+    $failure = $_
+    throw
+} finally {
+    [RgMailProbe]::SetCursorPos($cursorBefore.X, $cursorBefore.Y) | Out-Null
+    if (-not $appProcess.HasExited) {
+        $window = [RgMailProbe]::FindContentWindow($appProcess.Id)
+        if ($window -ne [IntPtr]::Zero) {
+            [RgMailProbe]::ShowWindow($window, 9) | Out-Null
+            [RgMailProbe]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        }
+        if (-not $appProcess.WaitForExit(5000)) {
+            Stop-Process -Id $appProcess.Id
+            if (-not $failure) { throw 'Preview did not close after WM_CLOSE; the fixture was terminated.' }
+        }
+    }
+}

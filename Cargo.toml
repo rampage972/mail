@@ -1,0 +1,39 @@
+[package]
+name = "rgmail"
+version = "0.2.0"
+edition = "2021"
+description = "A small native Windows IMAP mail client with unread taskbar badges"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+directories = "6"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+imap = "2.4.1"
+native-tls = "0.2"
+mailparse = "0.16"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "native-tls"] }
+keyring = { version = "3", features = ["windows-native"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+unicode-normalization = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+semver = "1"
+sha2 = "0.10"
+raw-window-handle = "0.6"
+html2text = "0.14"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ammonia = "4.2"
+base64 = "0.22"
+webbrowser = "1"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Controls"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[build-dependencies]
+winresource = "0.1"
