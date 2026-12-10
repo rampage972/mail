@@ -44,6 +44,7 @@ pub struct Body {
     pub attachments: Vec<Attachment>,
 }
 
+#[derive(Clone)]
 pub struct Attachment {
     pub name: String,
     pub data: Vec<u8>,
@@ -275,8 +276,147 @@ pub fn attachment_filename(value: &str) -> String {
 #[derive(Clone, Default)]
 pub struct Draft {
     pub to: String,
+    pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+#[cfg(test)]
+mod outgoing_tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings {
+            email: "sender@example.com".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cc_bcc_envelope_and_attachment_mime_round_trip() {
+        let draft = Draft {
+            to: "\"Doe, Jane\" <jane@example.com>; other@example.com".into(),
+            cc: "copy@example.com".into(),
+            bcc: "hidden@example.com".into(),
+            subject: "Kế hoạch".into(),
+            text: "Nội dung tiếng Việt".into(),
+            attachments: vec![
+                Attachment {
+                    name: "Kế hoạch.bin".into(),
+                    data: vec![0, 255, 128, 13, 10],
+                },
+                Attachment {
+                    name: "empty.txt".into(),
+                    data: vec![],
+                },
+            ],
+        };
+        let message = outgoing_message(&settings(), &draft).unwrap();
+        let recipients: Vec<_> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(recipients.len(), 4);
+        assert!(recipients.contains(&"hidden@example.com".to_owned()));
+        let raw = message.formatted();
+        assert!(!String::from_utf8_lossy(&raw).contains("hidden@example.com"));
+        let parsed = mailparse::parse_mail(&raw).unwrap();
+        assert_eq!(
+            parsed.headers.get_first_value("Cc").unwrap(),
+            "copy@example.com"
+        );
+        assert!(parsed.headers.get_first_value("Bcc").is_none());
+        assert_eq!(parsed.ctype.mimetype, "multipart/mixed");
+        assert_eq!(parsed.subparts[0].get_body().unwrap().trim(), draft.text);
+        for (part, attachment) in parsed.subparts[1..].iter().zip(&draft.attachments) {
+            assert_eq!(part.get_body_raw().unwrap(), attachment.data);
+            assert_eq!(
+                part.get_content_disposition().disposition,
+                mailparse::DispositionType::Attachment
+            );
+            assert_eq!(
+                part.get_content_disposition().params.get("filename"),
+                Some(&attachment.name)
+            );
+        }
+    }
+
+    #[test]
+    fn cc_or_bcc_alone_can_receive_and_invalid_addresses_are_rejected() {
+        for field in ["Cc", "Bcc"] {
+            let mut draft = Draft::default();
+            if field == "Cc" {
+                draft.cc = "copy@example.com".into();
+            } else {
+                draft.bcc = "hidden@example.com".into();
+            }
+            assert_eq!(
+                outgoing_message(&settings(), &draft)
+                    .unwrap()
+                    .envelope()
+                    .to()
+                    .len(),
+                1
+            );
+            if field == "Cc" {
+                draft.cc = "bad address".into();
+            } else {
+                draft.bcc = "bad address".into();
+            }
+            assert!(outgoing_message(&settings(), &draft)
+                .unwrap_err()
+                .to_string()
+                .contains(field));
+        }
+        assert!(outgoing_message(&settings(), &Draft::default()).is_err());
+    }
+
+    #[test]
+    fn plain_mail_uses_utf8_and_all_new_draft_fields_protect_updates() {
+        let draft = Draft {
+            to: "one@example.com".into(),
+            text: "Tiếng Việt".into(),
+            ..Default::default()
+        };
+        let raw = outgoing_message(&settings(), &draft).unwrap().formatted();
+        let parsed = mailparse::parse_mail(&raw).unwrap();
+        assert_eq!(parsed.ctype.charset, "utf-8");
+        assert_eq!(parsed.get_body().unwrap().trim(), draft.text);
+        assert!(Draft::default().is_empty());
+        assert!(!Draft {
+            cc: "copy@example.com".into(),
+            ..Default::default()
+        }
+        .is_empty());
+        assert!(!Draft {
+            bcc: "hidden@example.com".into(),
+            ..Default::default()
+        }
+        .is_empty());
+        assert!(!Draft {
+            attachments: vec![Attachment {
+                name: "empty.txt".into(),
+                data: vec![]
+            }],
+            ..Default::default()
+        }
+        .is_empty());
+    }
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.to.is_empty()
+            && self.cc.is_empty()
+            && self.bcc.is_empty()
+            && self.subject.is_empty()
+            && self.text.is_empty()
+            && self.attachments.is_empty()
+    }
 }
 
 pub(crate) fn connect_tls(settings: &Settings) -> Result<TlsStream<TcpStream>> {
@@ -733,22 +873,54 @@ pub fn outgoing_message(settings: &Settings, draft: &Draft) -> Result<lettre::Me
         settings.email.parse()?,
     ));
     let mut count = 0;
-    for address in draft.to.split(';').flat_map(|s| s.split(',')) {
-        if !address.trim().is_empty() {
-            builder = builder.to(address
-                .trim()
+    for (label, addresses) in [("Đến", &draft.to), ("Cc", &draft.cc), ("Bcc", &draft.bcc)] {
+        // The parser preserves quoted display names containing commas.
+        let addresses = addresses.replace(';', ",");
+        if !addresses.trim().is_empty() {
+            let mailboxes: lettre::message::Mailboxes = addresses
                 .parse()
-                .context("Địa chỉ người nhận không hợp lệ")?);
-            count += 1;
+                .with_context(|| format!("Địa chỉ {label} không hợp lệ"))?;
+            for mailbox in mailboxes {
+                builder = match label {
+                    "Cc" => builder.cc(mailbox),
+                    "Bcc" => builder.bcc(mailbox),
+                    _ => builder.to(mailbox),
+                };
+                count += 1;
+            }
         }
     }
     if count == 0 {
         bail!("Nhập ít nhất một người nhận.");
     }
-    Ok(builder
-        .message_id(None)
-        .subject(&draft.subject)
-        .body(draft.text.clone())?)
+    use lettre::message::{header::ContentType, MultiPart, SinglePart};
+    let text = SinglePart::builder()
+        .header(ContentType::TEXT_PLAIN)
+        .body(draft.text.clone());
+    let builder = builder.message_id(None).subject(&draft.subject);
+    if draft.attachments.is_empty() {
+        Ok(builder.singlepart(text)?)
+    } else {
+        if draft
+            .attachments
+            .iter()
+            .map(|a| a.data.len())
+            .sum::<usize>()
+            > crate::attachments::OUTGOING_LIMIT
+        {
+            bail!("Tổng tệp đính kèm vượt quá 18 MiB.");
+        }
+        let mut mixed = MultiPart::mixed().singlepart(text);
+        for attachment in &draft.attachments {
+            mixed = mixed.singlepart(
+                lettre::message::Attachment::new(attachment.name.clone()).body(
+                    attachment.data.clone(),
+                    ContentType::parse("application/octet-stream")?,
+                ),
+            );
+        }
+        Ok(builder.multipart(mixed)?)
+    }
 }
 
 pub fn send(settings: &Settings, draft: &Draft) -> Result<crate::sent_store::SentCopy> {

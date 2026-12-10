@@ -114,6 +114,7 @@ mod tests {
             to: "recipient@example.com".into(),
             subject: "Synthetic Sent copy".into(),
             text: "Not a real email".into(),
+            ..Default::default()
         };
         let message = crate::mail::outgoing_message(&settings, &draft).unwrap();
         let mut submissions = 0;

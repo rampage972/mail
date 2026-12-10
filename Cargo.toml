@@ -1,6 +1,6 @@
 [package]
 name = "rgmail"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 description = "A small native Windows IMAP mail client with unread taskbar badges"
 license = "MIT"

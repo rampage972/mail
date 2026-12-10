@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.7
+
+- Add Cc and private Bcc recipients, including multiple addresses and recipient validation.
+- Attach multiple files with a native file picker; show filenames, sizes and removal controls with an 18 MiB total limit.
+- Send UTF-8 MIME messages with exact attachment bytes, preserve drafts on failure and protect all draft fields during updates.
+
 ## 0.2.6
 
 - Save successful SMTP submissions into the server Sent folder, preferring its special-use flag and preserving the exact submitted MIME message.

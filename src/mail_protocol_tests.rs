@@ -164,6 +164,7 @@ fn sent_archive_prefers_special_use_folder_and_is_idempotent() {
             to: "recipient@example.com".into(),
             subject: "Thư thử nghiệm".into(),
             text: "Chỉ gửi tới máy chủ giả".into(),
+            ..Default::default()
         },
     )
     .unwrap();

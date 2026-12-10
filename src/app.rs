@@ -339,6 +339,86 @@ mod interaction_tests {
     }
 
     #[test]
+    fn compose_ui_shows_recipients_and_keeps_send_inside_compact_viewport() {
+        for size in [egui::vec2(1196.0, 799.0), egui::vec2(820.0, 600.0)] {
+            let mut app = preview_app();
+            app.compose_open = true;
+            app.draft.attachments.push(Attachment {
+                name: "report.bin".into(),
+                data: vec![0, 255],
+            });
+            let ctx = egui::Context::default();
+            ui::setup(&ctx);
+            let frame = eframe::Frame::_new_kittest();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            // Let egui measure and position the window before inspecting its final paint.
+            for _ in 0..3 {
+                let _ = ctx.run(input(), |ctx| app.compose_window(ctx, &frame));
+            }
+            let output = ctx.run(input(), |ctx| app.compose_window(ctx, &frame));
+            for label in ["Cc — Bản sao", "Bcc — Bản sao ẩn", "Gửi thư"] {
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                            Some(text)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing compose label: {label}"));
+                assert!(
+                    text.pos.y >= 0.0 && text.pos.y + text.galley.size().y <= size.y,
+                    "{label} is outside {size:?}"
+                );
+                assert!(text.pos.x >= 0.0 && text.pos.x + text.galley.size().x <= size.x);
+            }
+            assert_eq!(app.draft.attachments[0].data, vec![0, 255]);
+        }
+    }
+
+    #[test]
+    fn failed_send_preserves_all_recipients_and_attachment_bytes() {
+        let mut app = preview_app();
+        app.compose_open = true;
+        app.busy = true;
+        app.draft = Draft {
+            to: "to@example.com".into(),
+            cc: "copy@example.com".into(),
+            bcc: "hidden@example.com".into(),
+            text: "Synthetic draft".into(),
+            attachments: vec![Attachment {
+                name: "file.bin".into(),
+                data: vec![0, 255],
+            }],
+            ..Default::default()
+        };
+        let (events, receiver) = std::sync::mpsc::channel();
+        app.rx = receiver;
+        events
+            .send(Event::Error(
+                app.revision,
+                app.view_epoch,
+                "Fake SMTP failure".into(),
+            ))
+            .unwrap();
+        app.receive();
+        assert!(app.compose_open);
+        assert!(!app.busy);
+        assert_eq!(app.draft.to, "to@example.com");
+        assert_eq!(app.draft.cc, "copy@example.com");
+        assert_eq!(app.draft.bcc, "hidden@example.com");
+        assert_eq!(app.draft.text, "Synthetic draft");
+        assert_eq!(app.draft.attachments[0].data, vec![0, 255]);
+        events.send(Event::Sent(app.revision)).unwrap();
+        app.receive();
+        assert!(app.draft.is_empty());
+    }
+
+    #[test]
     fn delivered_mail_is_not_left_in_compose_when_only_sent_archival_fails() {
         let mut app = preview_app();
         app.compose_open = true;
@@ -1664,7 +1744,7 @@ impl MailApp {
             if reply {
                 let to=mailparse::addrparse(&body.from).ok().and_then(|list|list.iter().find_map(|a|if let mailparse::MailAddr::Single(i)=a{Some(i.addr.clone())}else{None})).unwrap_or_default();
                 let subject=if body.subject.to_lowercase().starts_with("re:"){body.subject.clone()}else{format!("Re: {}",body.subject)};
-                self.draft=Draft{to,subject,text:String::new()}; self.compose_open=true;
+                self.draft=Draft{to,subject,..Default::default()}; self.compose_open=true;
             }
             if let Some(unread)=mark { if let Some(snapshot)=&self.snapshot { self.mark_message(uid,snapshot.validity,unread); } }
             if delete { self.request_delete(vec![uid]); }
@@ -1898,7 +1978,7 @@ impl MailApp {
             if ui.add_enabled(!self.preview && !self.updater.busy, egui::Button::new("Kiểm tra cập nhật")).clicked() { self.updater.check(ui.ctx()); }
             if let Some(update) = &self.updater.available {
                 ui.label(format!("Phiên bản mới: {}", update.version));
-                let idle = !self.busy && !self.compose_open && self.draft.to.is_empty() && self.draft.subject.is_empty() && self.draft.text.is_empty() && self.download_result.is_none();
+                let idle = !self.busy && !self.compose_open && self.draft.is_empty() && self.download_result.is_none();
                 if ui.add_enabled(!self.preview && !self.updater.busy && idle, primary("Cập nhật và khởi động lại")).clicked() { self.updater.download(ui.ctx()); }
                 if !idle { muted(ui, "Hãy hoàn tất thao tác và gửi hoặc xoá nội dung bản nháp trước khi cập nhật."); }
             }
@@ -2086,45 +2166,114 @@ impl MailApp {
         }
     }
 
-    fn compose_window(&mut self, ctx: &egui::Context) {
+    fn compose_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if !self.compose_open {
             return;
         }
         let mut open = true;
         let mut send = false;
+        let mut attach = false;
         egui::Window::new("Soạn thư")
             .open(&mut open)
             .default_width(620.0)
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.add_enabled_ui(!self.busy, |ui| {
-                    input(
-                        ui,
-                        "Đến",
-                        &mut self.draft.to,
-                        "Địa chỉ email; ngăn cách nhiều địa chỉ bằng dấu ;",
-                        false,
-                    );
-                    input(
-                        ui,
-                        "Tiêu đề",
-                        &mut self.draft.subject,
-                        "Thư này nói về điều gì?",
-                        false,
-                    );
-                    let l = ui.label(RichText::new("Nội dung").strong());
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.screen_rect().height() - 340.0).max(120.0))
+                        .id_salt("compose-fields")
+                        .max_height((ctx.screen_rect().height() - 230.0).max(200.0))
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.draft.text)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(10)
-                                    .margin(12.0),
-                            )
-                            .labelled_by(l.id);
+                            input(
+                                ui,
+                                "Đến",
+                                &mut self.draft.to,
+                                "Địa chỉ email; ngăn cách nhiều địa chỉ bằng dấu ;",
+                                false,
+                            );
+                            ui.columns(2, |columns| {
+                                input(
+                                    &mut columns[0],
+                                    "Cc — Bản sao",
+                                    &mut self.draft.cc,
+                                    "cc@example.com",
+                                    false,
+                                );
+                                input(
+                                    &mut columns[1],
+                                    "Bcc — Bản sao ẩn",
+                                    &mut self.draft.bcc,
+                                    "bcc@example.com",
+                                    false,
+                                );
+                            });
+                            muted(
+                                ui,
+                                "Ngăn cách địa chỉ bằng dấu ; hoặc , • Bcc được ẩn với người nhận.",
+                            );
+                            input(
+                                ui,
+                                "Tiêu đề",
+                                &mut self.draft.subject,
+                                "Thư này nói về điều gì?",
+                                false,
+                            );
+                            let l = ui.label(RichText::new("Nội dung").strong());
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.draft.text)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(10)
+                                            .margin(12.0),
+                                    )
+                                    .labelled_by(l.id);
+                                });
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                attach = ui.button("Đính kèm tệp…").clicked();
+                                let bytes: usize =
+                                    self.draft.attachments.iter().map(|a| a.data.len()).sum();
+                                muted(
+                                    ui,
+                                    &format!(
+                                        "{} tệp • {:.2} / 18 MiB",
+                                        self.draft.attachments.len(),
+                                        bytes as f64 / 1048576.0
+                                    ),
+                                );
+                            });
+                            let mut remove = None;
+                            for (index, attachment) in self.draft.attachments.iter().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .button("Gỡ")
+                                            .on_hover_text(format!("Gỡ {}", attachment.name))
+                                            .clicked()
+                                        {
+                                            remove = Some(index);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(format!(
+                                                "{} ({:.1} KiB)",
+                                                attachment.name,
+                                                attachment.data.len() as f64 / 1024.0
+                                            ))
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                            }
+                            if let Some(index) = remove {
+                                self.draft.attachments.remove(index);
+                            }
                         });
+                    ui.separator();
                     send = ui.add_enabled(!self.preview, primary("Gửi thư")).clicked();
+                    if self.preview {
+                        muted(ui, "Chế độ xem thử — không gửi email.");
+                    }
                 });
                 if self.busy {
                     ui.horizontal(|ui| {
@@ -2137,11 +2286,19 @@ impl MailApp {
                 }
                 muted(
                     ui,
-                    "Gửi thư văn bản và lưu bản sao vào thư mục Đã gửi. Chưa hỗ trợ gửi tệp đính kèm.",
+                    "Gửi thư và tệp đính kèm; lưu bản sao vào thư mục Đã gửi.",
                 );
             });
         if !open {
             self.compose_open = false;
+        }
+        if attach {
+            match platform::outgoing_attachment_paths(frame)
+                .and_then(|paths| crate::attachments::add_outgoing(&mut self.draft, &paths))
+            {
+                Ok(()) => self.error = None,
+                Err(error) => self.error = Some(format!("Chưa đính kèm được tệp: {error:#}")),
+            }
         }
         if send {
             self.command(Command::Send(self.draft.clone()));
@@ -2489,9 +2646,7 @@ impl eframe::App for MailApp {
         if self.updater.ready()
             && !self.busy
             && !self.compose_open
-            && self.draft.to.is_empty()
-            && self.draft.subject.is_empty()
-            && self.draft.text.is_empty()
+            && self.draft.is_empty()
             && self.download_result.is_none()
         {
             match self.updater.install() {
@@ -2640,7 +2795,7 @@ impl eframe::App for MailApp {
             }
             self.reader(ctx, compact);
         }
-        self.compose_window(ctx);
+        self.compose_window(ctx, frame);
         self.settings_window(ctx);
         self.delete_dialog(ctx);
         let hidden = self.settings_open

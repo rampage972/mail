@@ -6,6 +6,44 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Leaves room for base64 expansion under common 25 MiB SMTP limits.
+pub const OUTGOING_LIMIT: usize = 18 * 1024 * 1024;
+
+pub fn add_outgoing(draft: &mut crate::mail::Draft, paths: &[PathBuf]) -> Result<()> {
+    use std::io::Read;
+    let mut remaining = OUTGOING_LIMIT.saturating_sub(
+        draft
+            .attachments
+            .iter()
+            .map(|a| a.data.len())
+            .sum::<usize>(),
+    );
+    let mut added = Vec::new();
+    for path in paths {
+        let file = fs::File::open(path)
+            .with_context(|| format!("Không đọc được tệp {}", path.display()))?;
+        anyhow::ensure!(file.metadata()?.is_file(), "Hãy chọn tệp thông thường.");
+        let mut data = Vec::new();
+        file.take(remaining as u64 + 1).read_to_end(&mut data)?;
+        anyhow::ensure!(
+            data.len() <= remaining,
+            "Tổng tệp đính kèm vượt quá 18 MiB. Hãy chọn ít tệp hơn."
+        );
+        remaining -= data.len();
+        added.push(crate::mail::Attachment {
+            name: path
+                .file_name()
+                .context("Tệp không có tên")?
+                .to_string_lossy()
+                .into_owned(),
+            data,
+        });
+    }
+    // Commit the whole selection only after every file was read successfully.
+    draft.attachments.extend(added);
+    Ok(())
+}
+
 fn mark_downloaded(path: &Path) -> Result<()> {
     let mut zone = path.as_os_str().to_os_string();
     zone.push(":Zone.Identifier");
@@ -50,6 +88,33 @@ pub fn save_unique(directory: &Path, name: &str, data: &[u8]) -> Result<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outgoing_selection_is_atomic_bounded_and_keeps_selected_bytes() {
+        let directory =
+            std::env::temp_dir().join(format!("rgmail-outgoing-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let small = directory.join("report.txt");
+        let large = directory.join("large.bin");
+        fs::write(&small, b"selected bytes").unwrap();
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(OUTGOING_LIMIT as u64 + 1)
+            .unwrap();
+        let mut draft = crate::mail::Draft::default();
+        assert!(add_outgoing(&mut draft, &[small.clone(), large.clone()]).is_err());
+        assert!(draft.attachments.is_empty());
+        assert!(add_outgoing(&mut draft, &[small.clone(), directory.join("missing")]).is_err());
+        assert!(draft.attachments.is_empty());
+        add_outgoing(&mut draft, std::slice::from_ref(&small)).unwrap();
+        fs::write(&small, b"changed").unwrap();
+        assert_eq!(draft.attachments[0].data, b"selected bytes");
+        assert_eq!(draft.attachments[0].name, "report.txt");
+        add_outgoing(&mut draft, &[]).unwrap();
+        assert_eq!(draft.attachments.len(), 1);
+        fs::remove_file(small).unwrap();
+        fs::remove_file(large).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
     #[test]
     fn duplicate_downloads_preserve_original_bytes_and_stay_in_destination() {
         let directory = std::env::temp_dir().join(format!(

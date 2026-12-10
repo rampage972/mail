@@ -45,6 +45,17 @@ public static class RgMailProbe {
         WriteText(found,0x000C,IntPtr.Zero,path);
         return true;
     }
+    public static bool SetOpenPaths(IntPtr dialog, string paths) {
+        var found=IntPtr.Zero;
+        EnumChildWindows(dialog,(h,data)=>{
+            var cls=new StringBuilder(256); GetClassName(h,cls,256);
+            if(cls.ToString()=="Edit" && IsWindowVisible(h)) { found=h; return false; }
+            return true;
+        },IntPtr.Zero);
+        if(found==IntPtr.Zero) return false;
+        WriteText(found,0x000C,IntPtr.Zero,paths);
+        return true;
+    }
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     public static string[] InspectChildren(IntPtr parent) {
         var rows = new List<string>();
@@ -321,7 +332,49 @@ try {
             throw 'Preview is not foreground; screen capture cancelled.'
         }
         Save-MailWindow $window $Scenario
-        if ($MailboxChecks) {
+        if ($Scenario -eq 'compose') {
+            Click-MailControl $window 'Soạn thư'
+            $null = Find-MailControl $window 'Cc — Bản sao'
+            $null = Find-MailControl $window 'Bcc — Bản sao ẩn'
+            if ((Find-MailControl $window 'Gửi thư').Current.IsEnabled) { throw 'Preview must never send email.' }
+            Click-MailControl $window 'Đính kèm tệp…'
+            $dialog = [IntPtr]::Zero
+            for ($i=0; $i -lt 40; $i++) {
+                $dialog = [RgMailProbe]::FindDialog($appProcess.Id)
+                if ($dialog -ne [IntPtr]::Zero) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($dialog -eq [IntPtr]::Zero) { throw 'Open attachment dialog did not appear.' }
+            [RgMailProbe]::PostMessage($dialog, 0x0111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Milliseconds 500
+            $first = Join-Path $outputDir 'compose-report.txt'
+            $second = Join-Path $outputDir 'compose-data.bin'
+            [IO.File]::WriteAllText($first, 'Synthetic attachment only')
+            [IO.File]::WriteAllBytes($second, [byte[]](0,255,128))
+            Click-MailControl $window 'Đính kèm tệp…'
+            $set = $false
+            for ($i=0; $i -lt 40; $i++) {
+                $dialog = [RgMailProbe]::FindDialog($appProcess.Id)
+                if ($dialog -ne [IntPtr]::Zero) {
+                    $set = [RgMailProbe]::SetOpenPaths($dialog, ('"' + $first + '" "' + $second + '"'))
+                    if ($set) { break }
+                }
+                Start-Sleep -Milliseconds 150
+            }
+            if (-not $set) { throw 'Open dialog filename editor not found.' }
+            [RgMailProbe]::PostMessage($dialog, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Seconds 1
+            $null = Find-MailControl $window 'compose-report.txt (0.0 KiB)'
+            $null = Find-MailControl $window 'compose-data.bin (0.0 KiB)'
+            Save-MailWindow $window 'compose-attachments'
+            Click-MailControl $window 'Gỡ'
+            $null = Find-MailControl $window 'compose-data.bin (0.0 KiB)'
+            [RgMailProbe]::MoveWindow($window, 50, 50, 820, 640, $true) | Out-Null
+            Start-Sleep -Milliseconds 500
+            $null = Find-MailControl $window 'Gửi thư'
+            Save-MailWindow $window 'compose-compact'
+            Write-Output 'Compose: Cc/Bcc, disabled preview sending, native multi-file picker, cancel, attachment removal and compact layout OK'
+        } elseif ($MailboxChecks) {
             Test-MailboxActions $window
         } elseif ($Scenario -eq 'inbox') {
             Click-MailControl $window 'Mai Nguyễn; Kế hoạch cho tuần làm việc mới; Chưa đọc'

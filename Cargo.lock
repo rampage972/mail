@@ -3616,7 +3616,7 @@ dependencies = [
 
 [[package]]
 name = "rgmail"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "ammonia",
  "anyhow",

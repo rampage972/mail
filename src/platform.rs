@@ -179,6 +179,45 @@ pub fn known_folder(id: &windows::core::GUID) -> Result<std::path::PathBuf> {
     }
 }
 
+pub fn outgoing_attachment_paths(frame: &eframe::Frame) -> Result<Vec<std::path::PathBuf>> {
+    use windows::core::HRESULT;
+    use windows::Win32::{Foundation::ERROR_CANCELLED, System::Com::CoTaskMemFree};
+    let RawWindowHandle::Win32(handle) = frame.window_handle()?.as_raw() else {
+        anyhow::bail!("Hộp thoại chọn tệp yêu cầu Windows");
+    };
+    let owner = HWND(handle.hwnd.get() as *mut _);
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(w!("Chọn tệp đính kèm"))?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST
+                | FOS_ALLOWMULTISELECT
+                | FOS_NOCHANGEDIR,
+        )?;
+        if let Err(error) = dialog.Show(owner) {
+            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(Vec::new());
+            }
+            return Err(error.into());
+        }
+        let results = dialog.GetResults()?;
+        let mut paths = Vec::new();
+        for index in 0..results.GetCount()? {
+            let raw = results
+                .GetItemAt(index)?
+                .GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = raw.to_string().map(std::path::PathBuf::from);
+            CoTaskMemFree(Some(raw.0.cast()));
+            paths.push(path?);
+        }
+        Ok(paths)
+    }
+}
+
 pub fn attachment_destination(
     frame: &eframe::Frame,
     name: &str,
