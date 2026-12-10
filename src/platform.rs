@@ -34,6 +34,7 @@ const TRAY_MESSAGE: u32 = WM_APP + 21;
 const TRAY_ID: u32 = 1;
 const SUBCLASS_ID: usize = 0x4c4d;
 const BACKGROUND_TIMER: usize = 0x4c4d01;
+const HIDDEN_REPAINT_TIMER: usize = 0x4c4d02;
 
 pub struct Instance(HANDLE);
 impl Instance {
@@ -93,6 +94,68 @@ pub fn initialize(preview: bool) {
         } else {
             w!("Local.RgMail")
         });
+    }
+}
+
+fn window_identity(hwnd: HWND, preview: bool) -> Result<()> {
+    use windows::core::{GUID, PROPVARIANT};
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+    };
+    let exe = std::env::current_exe()?;
+    let path = exe.to_string_lossy();
+    // Give portable launches their own relaunch/icon information instead of
+    // letting Explorer resolve an older installed shortcut with the same ID.
+    let values = [
+        (
+            2,
+            format!("\"{path}\"{}", if preview { " --preview" } else { "" }),
+        ),
+        (3, format!("{path},-101")),
+        (4, format!("@{path},-100")),
+        (
+            5,
+            if preview {
+                "Local.RgMail.Preview"
+            } else {
+                APP_ID
+            }
+            .into(),
+        ),
+    ];
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd)?;
+        for (pid, value) in values {
+            store.SetValue(
+                &PROPERTYKEY {
+                    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+                    pid,
+                },
+                &PROPVARIANT::from(value.as_str()),
+            )?;
+        }
+        store.Commit()?;
+    }
+    Ok(())
+}
+
+fn clear_window_identity(hwnd: HWND) {
+    use windows::core::{GUID, PROPVARIANT};
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+    };
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) {
+            for pid in [2, 3, 4, 5] {
+                let _ = store.SetValue(
+                    &PROPERTYKEY {
+                        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+                        pid,
+                    },
+                    &PROPVARIANT::default(),
+                );
+            }
+        }
     }
 }
 
@@ -190,24 +253,30 @@ pub fn write_shortcut(shortcut: &std::path::Path, arguments: &str) -> Result<()>
 }
 
 fn pixels(count: Option<usize>) -> Vec<u8> {
-    if count.is_none() {
-        return crate::branding::rgba(32);
-    }
-    let mut rgba = vec![0; 32 * 32 * 4];
-    for y in 2..30usize {
-        for x in 2..30usize {
-            let color = if count.is_some() {
-                [208, 43, 69, 255]
-            } else if (8..24).contains(&y) && (5..27).contains(&x) {
-                [239, 246, 255, 255]
-            } else {
-                [44, 104, 218, 255]
-            };
-            rgba[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4].copy_from_slice(&color);
+    let mut rgba = crate::branding::rgba(32);
+    if count.is_some_and(|count| count > 0) {
+        let label = badge_label(count.unwrap());
+        let width = match label.len() {
+            1 => 16,
+            2 => 20,
+            _ => 24,
+        };
+        let left = 32 - width;
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let dx = (x as f32 - (left as f32 + width as f32 / 2.0)).abs()
+                    - (width as f32 / 2.0 - 7.0);
+                let distance = dx.max(0.0).hypot(y as f32 - 24.0);
+                if y >= 16 && distance <= 7.5 {
+                    let color = if distance > 6.5 {
+                        [255, 255, 255, 255]
+                    } else {
+                        [208, 43, 69, 255]
+                    };
+                    rgba[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4].copy_from_slice(&color);
+                }
+            }
         }
-    }
-    if let Some(count) = count {
-        // Bitmap numerals stay legible when Windows scales the 32px overlay to 16px.
         let glyphs = [
             [7, 5, 5, 5, 7],
             [2, 6, 2, 2, 7],
@@ -219,38 +288,59 @@ fn pixels(count: Option<usize>) -> Vec<u8> {
             [7, 1, 1, 1, 1],
             [7, 5, 7, 5, 7],
             [7, 5, 7, 1, 7],
+            [0, 2, 7, 2, 0],
         ];
-        let label = if count > 99 {
-            "99".to_owned()
-        } else {
-            count.to_string()
-        };
-        let scale = if label.len() == 1 { 4 } else { 3 };
-        let width = label.len() * 4 * scale - scale;
-        let start = (32 - width) / 2;
-        for (i, digit) in label.bytes().enumerate() {
-            for (y, row) in glyphs[(digit - b'0') as usize].iter().enumerate() {
+        let text_width = label.len() * 8 - 2;
+        let start = left + (width - text_width) / 2;
+        for (index, digit) in label.bytes().enumerate() {
+            let glyph = if digit == b'+' {
+                &glyphs[10]
+            } else {
+                &glyphs[(digit - b'0') as usize]
+            };
+            for (y, row) in glyph.iter().enumerate() {
                 for x in 0..3 {
                     if row & (1 << (2 - x)) != 0 {
-                        for sy in 0..scale {
-                            for sx in 0..scale {
-                                let px = start + i * 4 * scale + x * scale + sx;
-                                let py = (32 - 5 * scale) / 2 + y * scale + sy;
-                                rgba[(py * 32 + px) * 4..(py * 32 + px) * 4 + 4]
-                                    .copy_from_slice(&[255, 255, 255, 255]);
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let offset =
+                                    ((19 + y * 2 + dy) * 32 + start + index * 8 + x * 2 + dx) * 4;
+                                rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
                             }
                         }
                     }
                 }
             }
         }
-    } else {
-        for x in 6..26usize {
-            let y = 9 + (x.min(31 - x) - 6) / 2;
-            rgba[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4].copy_from_slice(&[44, 104, 218, 255]);
-        }
     }
     rgba
+}
+
+fn badge_label(count: usize) -> String {
+    if count > 99 {
+        "99+".into()
+    } else {
+        count.to_string()
+    }
+}
+
+pub fn open_attachment(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        anyhow::bail!("Không mở được tệp bằng ứng dụng mặc định của Windows");
+    }
+    Ok(())
 }
 
 pub fn app_icon() -> egui::IconData {
@@ -262,8 +352,11 @@ pub fn app_icon() -> egui::IconData {
 }
 
 fn icon(count: Option<usize>) -> Result<HICON> {
-    let rgba = pixels(count);
-    let mut bgra = rgba.clone();
+    icon_from_pixels(&pixels(count))
+}
+
+fn icon_from_pixels(rgba: &[u8]) -> Result<HICON> {
+    let mut bgra = rgba.to_vec();
     for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
@@ -290,7 +383,16 @@ unsafe extern "system" fn subclass(
 ) -> LRESULT {
     if msg == WM_TIMER && wp.0 == BACKGROUND_TIMER {
         let _ = KillTimer(hwnd, BACKGROUND_TIMER);
-        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wp.0 == HIDDEN_REPAINT_TIMER {
+        // Winit requests WM_PAINT via invalidation, which Windows suppresses for
+        // hidden windows. Keep UI-side mail events, tray state and popup actions
+        // flowing while the actual IMAP polling remains on the worker thread.
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+        }
         return LRESULT(0);
     }
     if Some(&msg) == TASKBAR_CREATED.get() {
@@ -346,6 +448,7 @@ pub struct Shell {
     tray_icon: HICON,
     taskbar: ITaskbarList3,
     last_count: Option<usize>,
+    last_visible: bool,
 }
 
 impl Shell {
@@ -358,6 +461,10 @@ impl Shell {
         let _ = REPAINT.set(ctx.clone());
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            window_identity(
+                hwnd,
+                std::env::args().any(|arg| arg.starts_with("--preview")),
+            )?;
             let taskbar: ITaskbarList3 =
                 CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
             taskbar.HrInit()?;
@@ -370,8 +477,12 @@ impl Shell {
                 tray_icon: icon(None)?,
                 taskbar,
                 last_count: None,
+                last_visible: true,
             };
             shell.add_tray()?;
+            if SetTimer(hwnd, HIDDEN_REPAINT_TIMER, 1000, None) == 0 {
+                anyhow::bail!("Không khởi tạo được xử lý thư khi chạy ngầm");
+            }
             Ok(shell)
         }
     }
@@ -401,18 +512,32 @@ impl Shell {
             self.add_tray()?;
             self.last_count = None;
         }
-        if self.last_count == Some(count) {
+        let visible = !self.hidden();
+        if self.last_count == Some(count) && self.last_visible == visible {
             return Ok(());
         }
         let overlay = if count > 0 {
-            icon(Some(count))?
+            let mut dot = vec![0; 32 * 32 * 4];
+            for y in 0..32usize {
+                for x in 0..32usize {
+                    if (x as f32 - 16.0).hypot(y as f32 - 16.0) <= 10.0 {
+                        dot[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4]
+                            .copy_from_slice(&[208, 43, 69, 255]);
+                    }
+                }
+            }
+            icon_from_pixels(&dot)?
         } else {
             HICON::default()
         };
         let text: Vec<u16> = format!("{count} thư chưa đọc\0").encode_utf16().collect();
-        let result = unsafe {
-            self.taskbar
-                .SetOverlayIcon(self.hwnd, overlay, PCWSTR(text.as_ptr()))
+        let result = if visible {
+            unsafe {
+                self.taskbar
+                    .SetOverlayIcon(self.hwnd, overlay, PCWSTR(text.as_ptr()))
+            }
+        } else {
+            Ok(())
         };
         if !overlay.is_invalid() {
             unsafe {
@@ -434,19 +559,7 @@ impl Shell {
         }
         self.tray_icon = next_icon;
         self.last_count = Some(count);
-        Ok(())
-    }
-    pub fn notify(&self, title: &str, text: &str) -> Result<()> {
-        let mut data = self.data();
-        data.uFlags = NIF_INFO;
-        data.dwInfoFlags = NIIF_INFO;
-        copy_wide(&mut data.szInfoTitle, title);
-        copy_wide(&mut data.szInfo, text);
-        unsafe {
-            if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
-                anyhow::bail!("Windows không nhận thông báo thư mới");
-            }
-        }
+        self.last_visible = visible;
         Ok(())
     }
     pub fn restore(&self) {
@@ -455,17 +568,44 @@ impl Shell {
             let _ = SetForegroundWindow(self.hwnd);
         }
     }
-    pub fn minimize(&self) {
+    pub fn hide_to_tray(&self) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
-    pub fn start_minimized(&self) -> Result<()> {
+    pub fn hidden(&self) -> bool {
+        unsafe { !IsWindowVisible(self.hwnd).as_bool() }
+    }
+    pub fn notification_position(&self, scale: f32, size: egui::Vec2) -> Option<egui::Pos2> {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if !GetMonitorInfoW(
+                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            )
+            .as_bool()
+            {
+                return None;
+            }
+        }
+        let scale = scale.max(0.5);
+        Some(egui::pos2(
+            (info.rcWork.right as f32 / scale - size.x - 16.0).max(info.rcWork.left as f32 / scale),
+            (info.rcWork.bottom as f32 / scale - size.y - 16.0).max(info.rcWork.top as f32 / scale),
+        ))
+    }
+    pub fn start_background(&self) -> Result<()> {
         // Queue a native message after the first paint/show. This also works
         // before egui's first redraw callback has been installed.
         unsafe {
             if SetTimer(self.hwnd, BACKGROUND_TIMER, 150, None) == 0 {
-                anyhow::bail!("Không lên lịch mở thu nhỏ được");
+                anyhow::bail!("Không lên lịch chạy ngầm được");
             }
         }
         Ok(())
@@ -474,8 +614,10 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        clear_window_identity(self.hwnd);
         unsafe {
             let _ = KillTimer(self.hwnd, BACKGROUND_TIMER);
+            let _ = KillTimer(self.hwnd, HIDDEN_REPAINT_TIMER);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
             let _ = self
                 .taskbar
@@ -492,4 +634,84 @@ pub fn actions() -> (bool, bool, bool) {
         SYNC.swap(false, Ordering::Relaxed),
         EXIT.swap(false, Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_tray_counts_change_digits_and_preserve_the_mail_logo() {
+        let base = crate::branding::rgba(32);
+        assert_eq!(pixels(Some(0)), base);
+        assert_ne!(pixels(Some(1)), pixels(Some(2)));
+        for count in [1, 9, 10, 99, 100, usize::MAX] {
+            let badge = pixels(Some(count));
+            assert_eq!(&badge[..32 * 16 * 4], &base[..32 * 16 * 4]);
+            assert_eq!(badge.len(), base.len());
+        }
+        assert_eq!(badge_label(1), "1");
+        assert_eq!(badge_label(99), "99");
+        assert_eq!(badge_label(100), "99+");
+    }
+
+    #[test]
+    fn portable_window_identity_resolves_current_executable_and_embedded_icons() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{BSTR, GUID};
+        use windows::Win32::UI::Shell::PropertiesSystem::{
+            IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            // Hidden native window: this check does not focus a window or touch shortcuts.
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("RgMail identity check"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            window_identity(hwnd, true).unwrap();
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).unwrap();
+            let value = |pid| {
+                let variant = store
+                    .GetValue(&PROPERTYKEY {
+                        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+                        pid,
+                    })
+                    .unwrap();
+                BSTR::try_from(&variant).unwrap().to_string()
+            };
+            let exe = std::env::current_exe().unwrap();
+            assert_eq!(value(3), format!("{},-101", exe.display()));
+            assert_eq!(value(2), format!("\"{}\" --preview", exe.display()));
+            assert_eq!(value(5), "Local.RgMail.Preview");
+            let wide: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut big = HICON::default();
+            let mut small = HICON::default();
+            assert!(
+                ExtractIconExW(
+                    PCWSTR(wide.as_ptr()),
+                    -101,
+                    Some(&mut big),
+                    Some(&mut small),
+                    1
+                ) > 0
+            );
+            assert!(!big.is_invalid() && !small.is_invalid());
+            DestroyIcon(big).unwrap();
+            DestroyIcon(small).unwrap();
+            clear_window_identity(hwnd);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 }

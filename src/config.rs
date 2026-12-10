@@ -52,9 +52,12 @@ impl Settings {
             changed = true;
         }
         if self.smtp_host.trim().is_empty() {
-            self.smtp_host = "smtp.vnpt.vn".into();
+            self.smtp_host = "email.vnpt.vn".into();
             self.smtp_port = 587;
             self.smtp_starttls = true;
+            changed = true;
+        } else if self.smtp_host.eq_ignore_ascii_case("smtp.vnpt.vn") {
+            self.smtp_host = "email.vnpt.vn".into();
             changed = true;
         }
         changed
@@ -135,9 +138,10 @@ impl Settings {
         if !path.exists() {
             return Ok(None);
         }
-        Ok(Some(
-            serde_json::from_slice(&fs::read(path)?).context("Tệp cấu hình bị lỗi")?,
-        ))
+        let mut settings: Self =
+            serde_json::from_slice(&fs::read(path)?).context("Tệp cấu hình bị lỗi")?;
+        settings.apply_vnpt_preset();
+        Ok(Some(settings))
     }
 }
 
@@ -175,6 +179,22 @@ mod tests {
         assert!(s.validate().is_err());
     }
     #[test]
+    fn legacy_vnpt_smtp_host_is_corrected_without_changing_transport() {
+        let mut settings = Settings {
+            email: "test@vnpt.vn".into(),
+            imap_host: "email.vnpt.vn".into(),
+            smtp_host: "smtp.vnpt.vn".into(),
+            smtp_port: 465,
+            smtp_starttls: false,
+            ..Settings::default()
+        };
+        assert!(settings.apply_vnpt_preset());
+        assert_eq!(settings.smtp_host, "email.vnpt.vn");
+        assert_eq!(settings.smtp_port, 465);
+        assert!(!settings.smtp_starttls);
+        assert!(!settings.apply_vnpt_preset());
+    }
+    #[test]
     fn password_is_never_serialized() {
         let json = serde_json::to_string(&Settings::default()).unwrap();
         assert!(!json.contains("password"));
@@ -188,7 +208,7 @@ mod tests {
         assert!(s.apply_vnpt_preset());
         assert_eq!(s.imap_host, "email.vnpt.vn");
         assert_eq!(s.imap_port, 993);
-        assert_eq!(s.smtp_host, "smtp.vnpt.vn");
+        assert_eq!(s.smtp_host, "email.vnpt.vn");
         assert_eq!(s.smtp_port, 587);
         assert!(s.smtp_starttls);
         s.imap_host = "custom.example.com".into();

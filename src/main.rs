@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod attachments;
 mod branding;
 mod config;
 mod dates;
 mod html_mail;
 mod mail;
+mod notifications;
 mod platform;
+mod quota;
+mod sent_store;
 mod startup;
 mod ui;
 mod updater;

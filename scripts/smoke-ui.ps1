@@ -1,4 +1,4 @@
-﻿param([string]$Executable = '', [string]$Scenario = 'inbox', [switch]$FeatureChecks)
+﻿param([string]$Executable = '', [string]$Scenario = 'inbox', [switch]$FeatureChecks, [switch]$MailboxChecks)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Executable) { $Executable = Join-Path $projectRoot 'target\release\rgmail.exe' }
@@ -172,6 +172,79 @@ function Test-FolderTree([IntPtr]$Handle) {
     $null = Find-MailControl $Handle '2026'
     Write-Output 'Folder tree: collapse and expand OK'
 }
+function Drag-MailControl([IntPtr]$Handle, [string]$Source, [string]$Target) {
+    $sourceBounds = (Find-MailControl $Handle $Source).Current.BoundingRectangle
+    $targetBounds = (Find-MailControl $Handle $Target).Current.BoundingRectangle
+    if ([RgMailProbe]::GetForegroundWindow() -ne $Handle) { throw 'Preview lost focus; drag cancelled.' }
+    $sourceX = [int]($sourceBounds.X + $sourceBounds.Width/2)
+    $sourceY = [int]($sourceBounds.Y + $sourceBounds.Height/2)
+    $targetX = [int]($targetBounds.X + $targetBounds.Width/2)
+    $targetY = [int]($targetBounds.Y + $targetBounds.Height/2)
+    [RgMailProbe]::SetCursorPos($sourceX, $sourceY) | Out-Null
+    Start-Sleep -Milliseconds 150
+    [RgMailProbe]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    try {
+        Start-Sleep -Milliseconds 150
+        for ($step = 1; $step -le 15; $step++) {
+            if ([RgMailProbe]::GetForegroundWindow() -ne $Handle) { throw 'Preview lost focus during drag.' }
+            [RgMailProbe]::SetCursorPos([int]($sourceX + ($targetX-$sourceX)*$step/15), [int]($sourceY + ($targetY-$sourceY)*$step/15)) | Out-Null
+            Start-Sleep -Milliseconds 40
+        }
+        Start-Sleep -Milliseconds 200
+        Save-MailWindow $Handle 'label-drop-hover'
+    } finally {
+        [RgMailProbe]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    }
+    Start-Sleep -Milliseconds 500
+}
+function Test-MailboxActions([IntPtr]$Handle) {
+    $mail = 'Mai Nguyễn; Kế hoạch cho tuần làm việc mới; Chưa đọc'
+    $team = 'Đội ngũ sản phẩm; Cập nhật thiết kế — một trải nghiệm email đơn giản hơn; Chưa đọc'
+    $calendar = 'Lịch công việc; Nhắc lịch: họp nhóm lúc 09:00 ngày mai; Đã đọc'
+    $null = Find-MailControl $Handle 'Còn 240.3 MB / 700.0 MB'
+    Drag-MailControl $Handle $mail '2026'
+    Assert-MailAbsent $Handle $mail
+    Click-MailControl $Handle '2026'
+    $null = Find-MailControl $Handle $mail
+    Click-MailControl $Handle 'Hộp thư đến (1)'
+    Assert-MailAbsent $Handle $mail
+    Click-MailControl $Handle 'Chọn thư: Cập nhật thiết kế — một trải nghiệm email đơn giản hơn'
+    Click-MailControl $Handle 'Chọn thư: Nhắc lịch: họp nhóm lúc 09:00 ngày mai'
+    $read = Find-MailControl $Handle 'Đánh dấu đã đọc'
+    $delete = Find-MailControl $Handle 'Xoá'
+    if ($read.Current.BoundingRectangle.Height -lt 36 -or $delete.Current.BoundingRectangle.Height -lt 36) { throw 'Selection actions are too small.' }
+    Save-MailWindow $Handle 'selection-actions'
+    Drag-MailControl $Handle $team 'Dự án'
+    Assert-MailAbsent $Handle $team
+    Assert-MailAbsent $Handle $calendar
+    Click-MailControl $Handle 'Dự án'
+    $null = Find-MailControl $Handle $team
+    $null = Find-MailControl $Handle $calendar
+    Click-MailControl $Handle 'Chọn thư: Cập nhật thiết kế — một trải nghiệm email đơn giản hơn'
+    Click-MailControl $Handle 'Di chuyển tới'
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, '2026')
+    $targets = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object { -not $_.Current.IsOffscreen })
+    $menuTarget = $targets | Sort-Object { $_.Current.BoundingRectangle.X } | Select-Object -Last 1
+    $bounds = $menuTarget.Current.BoundingRectangle
+    $origin = New-Object RgMailProbe+Point
+    [RgMailProbe]::ClientToScreen($Handle, [ref]$origin) | Out-Null
+    Click-MailWindow $Handle ([int]($bounds.X + $bounds.Width/2 - $origin.X)) ([int]($bounds.Y + $bounds.Height/2 - $origin.Y))
+    $null = Find-MailControl $Handle 'Bản xem trước · đã chuyển 1 thư'
+    Assert-MailAbsent $Handle $team
+    Click-MailControl $Handle '2026'
+    $null = Find-MailControl $Handle $team
+    $null = Find-MailControl $Handle $mail
+    Save-MailWindow $Handle 'moved-mail-and-quota'
+    Write-Output 'Mailbox actions: single/group moves, source/cache removal, move menu, quota and action sizes OK'
+}
+function Assert-MailAbsent([IntPtr]$Handle, [string]$Name) {
+    Start-Sleep -Milliseconds 300
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+    $matches = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object { -not $_.Current.IsOffscreen })
+    if ($matches.Count) { throw "Moved mail still visible in source: $Name" }
+}
 function Save-MailWindow([IntPtr]$Handle, [string]$Name) {
     $rect = New-Object RgMailProbe+Rect
     [RgMailProbe]::GetWindowRect($Handle, [ref]$rect) | Out-Null
@@ -227,13 +300,13 @@ try {
     $window = [RgMailProbe]::FindContentWindow($appProcess.Id)
     if ($window -eq 0) { throw 'No settled RgMail window found.' }
     if ($Scenario -eq 'background') {
-        for ($attempt = 0; $attempt -lt 20 -and -not [RgMailProbe]::IsIconic($window); $attempt++) { Start-Sleep -Milliseconds 250 }
-        if (-not [RgMailProbe]::IsIconic($window)) {
+        for ($attempt = 0; $attempt -lt 20 -and [RgMailProbe]::IsWindowVisible($window); $attempt++) { Start-Sleep -Milliseconds 250 }
+        if ([RgMailProbe]::IsWindowVisible($window)) {
             Get-CimInstance Win32_Process -Filter "ProcessId = $($appProcess.Id)" | Select-Object CommandLine | Format-List
             [RgMailProbe]::Inspect($appProcess.Id) | Write-Output
-            throw 'Background startup did not minimize the window.'
+            throw 'Background startup did not hide the window.'
         }
-        Write-Output 'Background startup: minimized OK'
+        Write-Output 'Background startup: hidden from taskbar, process remains alive OK'
     } else {
         [RgMailProbe]::ShowWindow($window, 9) | Out-Null
         [RgMailProbe]::SetForegroundWindow($window) | Out-Null
@@ -248,7 +321,9 @@ try {
             throw 'Preview is not foreground; screen capture cancelled.'
         }
         Save-MailWindow $window $Scenario
-        if ($Scenario -eq 'inbox') {
+        if ($MailboxChecks) {
+            Test-MailboxActions $window
+        } elseif ($Scenario -eq 'inbox') {
             Click-MailControl $window 'Mai Nguyễn; Kế hoạch cho tuần làm việc mới; Chưa đọc'
             Start-Sleep -Seconds 8
             Save-MailWindow $window 'reader'

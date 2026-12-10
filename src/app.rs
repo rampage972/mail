@@ -2,6 +2,7 @@ use crate::{
     config::Settings,
     html_mail,
     mail::{Attachment, Body, Draft, Folder, Header, Snapshot},
+    notifications::{MailNotice, MessageTarget, NoticeAction, Notifications},
     platform, startup,
     ui::{self, *},
     updater,
@@ -9,7 +10,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::mpsc::{Receiver, Sender},
     time::{Duration, SystemTime},
 };
@@ -19,6 +20,343 @@ use zeroize::Zeroize;
 enum SettingsTab {
     Account,
     Application,
+}
+
+#[derive(Clone, Default)]
+struct DragMail {
+    folder: String,
+    view: u64,
+    validity: u32,
+    uids: Vec<u32>,
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+
+    fn drag_to_folder(
+        uids: Vec<u32>,
+        selectable: bool,
+        trash: bool,
+        active: bool,
+    ) -> Option<(DragMail, String)> {
+        let ctx = egui::Context::default();
+        ui::setup(&ctx);
+        let header = Header {
+            uid: 12,
+            from: "Preview".into(),
+            subject: "Synthetic mail".into(),
+            date: String::new(),
+            unread: true,
+        };
+        let target = Folder {
+            path: "Projects/2026".into(),
+            name: "2026".into(),
+            depth: 0,
+            parent: None,
+            selectable,
+            trash,
+            sent: false,
+        };
+        let mut source_rect = egui::Rect::NOTHING;
+        let mut target_rect = egui::Rect::NOTHING;
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = mail_row(ui, &header, false, true);
+                    source_rect = response.rect;
+                    if response.drag_started() {
+                        response.dnd_set_drag_payload(DragMail {
+                            folder: "INBOX".into(),
+                            view: 7,
+                            validity: 77,
+                            uids: uids.clone(),
+                        });
+                    }
+                    let before = ui.cursor().min;
+                    folder_item(
+                        ui,
+                        &target,
+                        if active { &target.path } else { "INBOX" },
+                        0,
+                        true,
+                    );
+                    target_rect =
+                        egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), 32.0));
+                });
+            });
+            (source_rect.center(), target_rect.center())
+        };
+        let (source, destination) = frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(source)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: source,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        frame(vec![egui::Event::PointerMoved(
+            source + egui::vec2(20.0, 0.0),
+        )]);
+        frame(vec![egui::Event::PointerMoved(destination)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: destination,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        ctx.data_mut(|data| data.remove_temp(egui::Id::new("mail-move-drop")))
+    }
+
+    #[test]
+    fn single_and_group_drags_retain_source_mailbox_identity() {
+        for uids in [vec![12], vec![12, 99]] {
+            let (payload, destination) =
+                drag_to_folder(uids.clone(), true, false, false).expect("valid label drop");
+            assert_eq!(payload.folder, "INBOX");
+            assert_eq!(payload.view, 7);
+            assert_eq!(payload.validity, 77);
+            assert_eq!(payload.uids, uids);
+            assert_eq!(destination, "Projects/2026");
+        }
+    }
+
+    #[test]
+    fn label_drop_rejects_trash_current_folder_and_nonselectable_parents() {
+        for (selectable, trash, active) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            assert!(drag_to_folder(vec![12], selectable, trash, active).is_none());
+        }
+    }
+
+    fn preview_app() -> MailApp {
+        MailApp::with_mode(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            true,
+        )
+    }
+
+    #[test]
+    fn moved_mail_disappears_from_source_and_cache_across_navigation() {
+        let mut app = preview_app();
+        app.selected = Some(105);
+        app.selected_uids.extend([104, 105]);
+        app.command(Command::Move {
+            folder: "INBOX".into(),
+            view: 0,
+            validity: 1,
+            uids: vec![104, 105],
+            destination: "Projects/2026".into(),
+        });
+        assert_eq!(app.snapshot.as_ref().unwrap().total, 3);
+        assert_eq!(app.inbox_unread, 0);
+        assert!(app.selected.is_none() && app.selected_uids.is_empty());
+        assert_eq!(app.folder_cache["INBOX"].total, 3);
+        app.select_folder("Projects/2026".into());
+        let target = app.snapshot.as_ref().unwrap();
+        assert_eq!(target.total, 2);
+        assert_eq!(target.unread, 2);
+        app.select_folder("INBOX".into());
+        assert_eq!(app.snapshot.as_ref().unwrap().total, 3);
+        assert!(!app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .headers
+            .iter()
+            .any(|header| [104, 105].contains(&header.uid)));
+    }
+
+    #[test]
+    fn confirmed_move_stays_removed_when_subsequent_refresh_fails() {
+        let mut app = preview_app();
+        let (events, receiver) = std::sync::mpsc::channel();
+        app.rx = receiver;
+        app.selected = Some(105);
+        app.busy = true;
+        events
+            .send(Event::Moved(
+                app.revision,
+                app.view_epoch,
+                vec![105],
+                "Projects".into(),
+            ))
+            .unwrap();
+        events
+            .send(Event::Error(
+                app.revision,
+                app.view_epoch,
+                "Synthetic refresh failure".into(),
+            ))
+            .unwrap();
+        app.receive();
+        assert!(!app.busy);
+        assert!(app.error.is_some());
+        assert!(app.selected.is_none());
+        assert!(!app.folder_cache["INBOX"]
+            .headers
+            .iter()
+            .any(|header| header.uid == 105));
+    }
+
+    #[test]
+    fn compact_sidebar_displays_remaining_quota_inside_viewport() {
+        let mut app = preview_app();
+        let ctx = egui::Context::default();
+        ui::setup(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(780.0, 540.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.sidebar(ctx, true);
+            },
+        );
+        let quota_text = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                    if text.galley.job.text.contains("Còn 240.3 MB") {
+                        return Some(text);
+                    }
+                }
+                None
+            })
+            .expect("visible quota summary");
+        assert!(quota_text.pos.y >= 0.0 && quota_text.pos.y + quota_text.galley.size().y <= 540.0);
+    }
+
+    #[test]
+    fn clicking_notification_opens_matching_inbox_mail_and_keeps_draft() {
+        let mut app = preview_app();
+        app.select_folder("Sent".into());
+        app.compose_open = true;
+        app.draft.subject = "Unsent draft".into();
+        app.notification_target = Some(Some(MessageTarget {
+            uid: 105,
+            validity: 1,
+        }));
+        app.follow_notification();
+        assert_eq!(app.folder, "INBOX");
+        assert_eq!(app.selected, Some(105));
+        assert!(app.body.is_some());
+        assert!(app.compose_open);
+        assert_eq!(app.draft.subject, "Unsent draft");
+    }
+
+    #[test]
+    fn stale_notification_cannot_open_reused_uid_and_busy_work_is_not_interrupted() {
+        let mut app = preview_app();
+        app.notification_target = Some(Some(MessageTarget {
+            uid: 105,
+            validity: 999,
+        }));
+        app.busy = true;
+        app.follow_notification();
+        assert!(app.notification_target.is_some());
+        app.busy = false;
+        app.follow_notification();
+        assert!(app.notification_target.is_none());
+        assert!(app.body.is_none() && app.selected.is_none());
+        assert_eq!(app.snapshot.as_ref().unwrap().unread, 2);
+    }
+
+    #[test]
+    fn clicking_attachment_name_downloads_a_unique_preview_copy_for_opening() {
+        let ctx = egui::Context::default();
+        let mut app = MailApp::with_mode(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+        app.open_message(105, 1);
+        let mut render = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1180.0, 760.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.reader(ctx, false),
+            )
+        };
+        let output = render(vec![]);
+        let point = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                    if text.galley.job.text == "Ke-hoach.csv" {
+                        return Some(text.pos + text.galley.size() * 0.5);
+                    }
+                }
+                None
+            })
+            .expect("attachment filename is clickable");
+        render(vec![egui::Event::PointerMoved(point)]);
+        render(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        render(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(app.save_attachment, Some((0, true)));
+        app.download_attachment(&ctx, &eframe::Frame::_new_kittest());
+        let (path, open) = app
+            .download_result
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(open);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            app.body.as_ref().unwrap().attachments[0].data
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn delivered_mail_is_not_left_in_compose_when_only_sent_archival_fails() {
+        let mut app = preview_app();
+        app.compose_open = true;
+        app.draft.subject = "Synthetic sent message".into();
+        let (events, receiver) = std::sync::mpsc::channel();
+        app.rx = receiver;
+        events.send(Event::Sent(app.revision)).unwrap();
+        events
+            .send(Event::SentStored(
+                app.revision,
+                Some("Fake IMAP outage".into()),
+            ))
+            .unwrap();
+        app.receive();
+        assert!(!app.compose_open);
+        assert!(app.draft.subject.is_empty());
+        assert!(app.error.as_ref().unwrap().contains("không gửi lại"));
+    }
 }
 
 pub struct MailApp {
@@ -39,7 +377,11 @@ pub struct MailApp {
     rx: Receiver<Event>,
     revision: u64,
     snapshot: Option<Snapshot>,
+    folder_cache: BTreeMap<String, Snapshot>,
     tracker: NewMailTracker,
+    notifications: Notifications,
+    notification_target: Option<Option<MessageTarget>>,
+    announced_update: Option<String>,
     body: Option<Body>,
     selected: Option<u32>,
     busy: bool,
@@ -63,26 +405,31 @@ pub struct MailApp {
     view_epoch: u64,
     selected_uids: BTreeSet<u32>,
     inbox_unread: usize,
+    quota: Option<crate::quota::StorageQuota>,
+    quota_notice: String,
     viewer: html_mail::Viewer,
     html_rect: Option<egui::Rect>,
     formatted: bool,
     remote_images: bool,
     readable_font: bool,
-    save_attachment: Option<usize>,
-    download_result: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    save_attachment: Option<(usize, bool)>,
+    download_result: Option<Receiver<Result<(std::path::PathBuf, bool), String>>>,
     delete_confirmation: Option<Command>,
     logo: egui::TextureHandle,
 }
 
 impl MailApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_mode(cc, std::env::args().any(|a| a.starts_with("--preview")))
+    }
+
+    fn with_mode(cc: &eframe::CreationContext<'_>, preview: bool) -> Self {
         ui::setup(&cc.egui_ctx);
         let logo = cc.egui_ctx.load_texture(
             "rgmail-logo",
             egui::ColorImage::from_rgba_unmultiplied([96, 96], &crate::branding::rgba(96)),
             egui::TextureOptions::LINEAR,
         );
-        let preview = std::env::args().any(|a| a.starts_with("--preview"));
         let (tx, rx) = worker::start(cc.egui_ctx.clone());
         let (settings, error) = if preview {
             (
@@ -126,7 +473,11 @@ impl MailApp {
             rx,
             revision: 1,
             snapshot: None,
+            folder_cache: BTreeMap::new(),
             tracker: NewMailTracker::default(),
+            notifications: Notifications::default(),
+            notification_target: None,
+            announced_update: None,
             body: None,
             selected: None,
             error,
@@ -152,6 +503,8 @@ impl MailApp {
             view_epoch: 0,
             selected_uids: BTreeSet::new(),
             inbox_unread: 0,
+            quota: None,
+            quota_notice: "Đang kiểm tra dung lượng…".into(),
             viewer: html_mail::Viewer::default(),
             html_rect: None,
             formatted: true,
@@ -163,6 +516,22 @@ impl MailApp {
             logo,
         };
         if preview {
+            if std::env::args().any(|arg| arg == "--preview-notification") {
+                app.notifications.push(MailNotice::new(
+                    1,
+                    "Mai Nguyễn",
+                    "Kế hoạch cho tuần làm việc mới",
+                    "hello@example.com",
+                    Some(MessageTarget {
+                        uid: 105,
+                        validity: 1,
+                    }),
+                ).with_preview("Chào bạn, mình gửi kế hoạch tuần này. Nhờ bạn xem và phản hồi trước chiều nay nhé."));
+            }
+            app.quota = Some(crate::quota::StorageQuota {
+                used: 470733 * 1024,
+                limit: 700 * 1024 * 1024,
+            });
             app.snapshot = Some(preview_snapshot());
             app.inbox_unread = 2;
             app.folders.extend(
@@ -181,6 +550,7 @@ impl MailApp {
                     parent: path.rsplit_once('/').map(|(p, _)| p.to_string()),
                     selectable: true,
                     trash: path == "Trash",
+                    sent: path == "Sent",
                 }),
             );
             if std::env::args().any(|a| a == "--preview-empty") {
@@ -254,7 +624,45 @@ impl MailApp {
                     .filter(|h| h.unread)
                     .map(|h| h.uid)
                     .collect();
-                self.snapshot = Some(snapshot);
+                self.snapshot = Some(self.folder_cache.get(&folder).cloned().unwrap_or(snapshot));
+            }
+            Command::Move {
+                uids, destination, ..
+            } => {
+                if let Some(source) = &self.snapshot {
+                    let target =
+                        self.folder_cache
+                            .entry(destination.clone())
+                            .or_insert_with(|| Snapshot {
+                                folder: destination.clone(),
+                                headers: vec![],
+                                unread: 0,
+                                total: 0,
+                                validity: 1,
+                                next_uid: 1,
+                                unseen_uids: vec![],
+                            });
+                    for header in source.headers.iter().filter(|h| uids.contains(&h.uid)) {
+                        let mut copy = header.clone();
+                        copy.uid = target.next_uid;
+                        target.next_uid += 1;
+                        if copy.unread {
+                            target.unseen_uids.push(copy.uid);
+                        }
+                        target.headers.push(copy);
+                    }
+                    target.total = target.headers.len() as u32;
+                    target.unread = target.unseen_uids.len();
+                }
+                if self.folder == "INBOX" {
+                    self.preview_removed.extend(uids.iter().copied());
+                }
+                if self.folder == "Trash" {
+                    self.preview_trash
+                        .retain(|header| !uids.contains(&header.uid));
+                }
+                self.remove_messages(&uids);
+                self.status = format!("Bản xem trước · đã chuyển {} thư", uids.len());
             }
             Command::Read { uid, .. } => {
                 if let Some(h) = self
@@ -355,6 +763,15 @@ impl MailApp {
     }
 
     fn deleted(&mut self, uids: &[u32], permanent: bool) {
+        self.remove_messages(uids);
+        self.status = if permanent {
+            format!("Đã xoá vĩnh viễn {} thư", uids.len())
+        } else {
+            format!("Đã chuyển {} thư vào Thùng rác", uids.len())
+        };
+    }
+
+    fn remove_messages(&mut self, uids: &[u32]) {
         if let Some(snapshot) = &mut self.snapshot {
             let old_count = snapshot.headers.len();
             let unread_removed = snapshot
@@ -378,11 +795,10 @@ impl MailApp {
             self.selected = None;
             self.viewer.invalidate();
         }
-        self.status = if permanent {
-            format!("Đã xoá vĩnh viễn {} thư", uids.len())
-        } else {
-            format!("Đã chuyển {} thư vào Thùng rác", uids.len())
-        };
+        if let Some(snapshot) = &self.snapshot {
+            self.folder_cache
+                .insert(self.folder.clone(), snapshot.clone());
+        }
     }
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
@@ -418,7 +834,7 @@ impl MailApp {
     }
 
     fn download_attachment(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let Some(index) = self.save_attachment.take() else {
+        let Some((index, open)) = self.save_attachment.take() else {
             return;
         };
         let Some(attachment) = self
@@ -428,6 +844,35 @@ impl MailApp {
         else {
             return;
         };
+        if open {
+            let directory = if self.preview {
+                Ok(std::env::temp_dir().join("RgMail-preview-attachments"))
+            } else {
+                platform::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
+                    .map(|directory| directory.join("RgMail"))
+            };
+            let directory = match directory {
+                Ok(directory) => directory,
+                Err(error) => {
+                    self.error = Some(format!("Không tìm được thư mục tải xuống: {error:#}"));
+                    return;
+                }
+            };
+            let data = attachment.data.clone();
+            let name = attachment.name.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.download_result = Some(rx);
+            let repaint = ctx.clone();
+            self.status = "Đang tải và mở tệp đính kèm…".into();
+            std::thread::spawn(move || {
+                let result = crate::attachments::save_unique(&directory, &name, &data)
+                    .map(|path| (path, true))
+                    .map_err(|error| format!("Không tải được tệp: {error:#}"));
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            });
+            return;
+        }
         match platform::attachment_destination(frame, &attachment.name) {
             Ok(Some(path)) => {
                 let data = attachment.data.clone();
@@ -436,8 +881,8 @@ impl MailApp {
                 let repaint = ctx.clone();
                 self.status = "Đang lưu tệp đính kèm…".into();
                 std::thread::spawn(move || {
-                    let result = std::fs::write(&path, data)
-                        .map(|()| path)
+                    let result = crate::attachments::save(&path, &data)
+                        .map(|()| (path, false))
                         .map_err(|e| format!("Không lưu được tệp: {e}"));
                     let _ = tx.send(result);
                     repaint.request_repaint();
@@ -453,19 +898,36 @@ impl MailApp {
         if self.busy || self.folder == folder {
             return;
         }
+        if self.preview {
+            if let Some(snapshot) = &self.snapshot {
+                self.folder_cache
+                    .insert(self.folder.clone(), snapshot.clone());
+            }
+        }
         self.view_epoch += 1;
         self.folder = folder.clone();
         self.selected = None;
         self.body = None;
-        self.snapshot = None;
+        self.snapshot = self.folder_cache.get(&folder).cloned();
         self.selected_uids.clear();
         self.query.clear();
         self.unread_only = false;
         self.remote_images = false;
-        self.command(Command::SelectFolder {
-            folder,
-            view: self.view_epoch,
-        });
+        if self.preview || self.snapshot.is_none() {
+            self.command(Command::SelectFolder {
+                folder,
+                view: self.view_epoch,
+            });
+        } else if self
+            .tx
+            .send(Command::SelectFolder {
+                folder,
+                view: self.view_epoch,
+            })
+            .is_err()
+        {
+            self.error = Some("Tiến trình đồng bộ đã dừng. Hãy khởi động lại RgMail.".into());
+        }
     }
 
     fn folder_name(&self) -> String {
@@ -514,26 +976,102 @@ impl MailApp {
         });
     }
 
+    fn follow_notification(&mut self) {
+        if self.busy || self.notification_target.is_none() {
+            return;
+        }
+        if self.folder != "INBOX" {
+            self.select_folder("INBOX".into());
+            if self.busy {
+                return;
+            }
+        }
+        let target = self.notification_target.take().flatten();
+        if let (Some(target), Some(snapshot)) = (target, &self.snapshot) {
+            if snapshot.validity == target.validity
+                && snapshot
+                    .headers
+                    .iter()
+                    .any(|header| header.uid == target.uid)
+            {
+                self.open_message(target.uid, target.validity);
+            }
+        }
+    }
+
     fn receive(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Inbox(rev, inbox) if rev == self.revision => {
+                Event::Inbox(rev, inbox, preview) if rev == self.revision => {
                     self.inbox_unread = inbox.unread;
-                    let count = self.tracker.observe(&inbox);
-                    if count > 0 && self.settings.as_ref().is_some_and(|s| s.notifications) {
-                        if let Some(shell) = &self.shell {
-                            if let Err(e) = shell.notify(
-                                "RgMail — Có thư mới",
-                                &format!(
-                                    "{count} thư mới. Tổng cộng {} thư chưa đọc trong Inbox.",
-                                    inbox.unread
-                                ),
-                            ) {
-                                self.shell_error = Some(e.to_string());
-                            }
-                        }
+                    self.folder_cache.insert("INBOX".into(), inbox.clone());
+                    let uids = self.tracker.observe(&inbox);
+                    if !uids.is_empty() && self.settings.as_ref().is_some_and(|s| s.notifications) {
+                        let latest = inbox
+                            .headers
+                            .iter()
+                            .filter(|header| uids.contains(&header.uid))
+                            .max_by_key(|header| header.uid);
+                        let sender = latest
+                            .map(|header| sender_name(&header.from))
+                            .unwrap_or_else(|| "Thư mới".into());
+                        let subject = latest
+                            .map(|header| header.subject.as_str())
+                            .unwrap_or("Mở hộp thư đến để xem thư mới");
+                        let account = self
+                            .settings
+                            .as_ref()
+                            .map(|settings| settings.email.as_str())
+                            .unwrap_or_default();
+                        let target = latest.map(|header| MessageTarget {
+                            uid: header.uid,
+                            validity: inbox.validity,
+                        });
+                        self.notifications.push(
+                            MailNotice::new(uids.len(), &sender, subject, account, target)
+                                .with_preview(&preview),
+                        );
                     }
                 }
+                Event::Cached(rev, snapshot) if rev == self.revision => {
+                    if snapshot.folder == self.folder && !self.busy {
+                        if self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.validity != snapshot.validity)
+                        {
+                            self.body = None;
+                            self.selected = None;
+                            self.selected_uids.clear();
+                            self.viewer.invalidate();
+                        }
+                        self.selected_uids
+                            .retain(|uid| snapshot.headers.iter().any(|h| h.uid == *uid));
+                        self.snapshot = Some(snapshot.clone());
+                    }
+                    self.folder_cache.insert(snapshot.folder.clone(), snapshot);
+                }
+                Event::Moved(rev, view, uids, destination)
+                    if rev == self.revision && view == self.view_epoch =>
+                {
+                    self.folder_cache.remove(&destination);
+                    self.remove_messages(&uids);
+                    self.status = format!("Đã chuyển {} thư", uids.len());
+                }
+                Event::Quota(rev, result) if rev == self.revision => match result {
+                    Ok(Some(quota)) => {
+                        self.quota = Some(quota);
+                        self.quota_notice.clear();
+                    }
+                    Ok(None) => {
+                        self.quota = None;
+                        self.quota_notice = "Máy chủ không cung cấp dung lượng".into();
+                    }
+                    Err(_) => {
+                        self.quota = None;
+                        self.quota_notice = "Chưa đọc được dung lượng".into();
+                    }
+                },
                 Event::Folders(rev, folders) if rev == self.revision => self.folders = folders,
                 Event::Busy(rev, view) if rev == self.revision && view == self.view_epoch => {
                     self.busy = true;
@@ -555,10 +1093,12 @@ impl MailApp {
                     }
                     self.selected_uids
                         .retain(|uid| snapshot.headers.iter().any(|h| h.uid == *uid));
+                    self.folder_cache
+                        .insert(snapshot.folder.clone(), snapshot.clone());
                     self.snapshot = Some(snapshot);
                     self.busy = false;
                     self.error = None;
-                    self.status = format!("Đã cập nhật {}", self.folder_name());
+                    self.status = "Hộp thư đã sẵn sàng".into();
                     self.last_sync = Some(SystemTime::now());
                     if self.settings_open && self.settings_tab == SettingsTab::Account {
                         self.settings_notice =
@@ -581,13 +1121,35 @@ impl MailApp {
                 Event::Deleted(rev, view, uids, permanent)
                     if rev == self.revision && view == self.view_epoch =>
                 {
+                    for target in self.folders.iter().filter(|folder| folder.trash) {
+                        self.folder_cache.remove(&target.path);
+                    }
                     self.deleted(&uids, permanent);
                 }
                 Event::Sent(rev) if rev == self.revision => {
                     self.busy = false;
                     self.compose_open = false;
                     self.draft = Draft::default();
-                    self.status = "Đã gửi thư".into();
+                    self.status = "Đã gửi thư. Đang lưu bản sao vào Đã gửi…".into();
+                }
+                Event::InvalidateFolder(rev, path) if rev == self.revision => {
+                    self.folder_cache.remove(&path);
+                    if self.folder == path {
+                        self.snapshot = None;
+                        self.selected = None;
+                        self.body = None;
+                        self.selected_uids.clear();
+                        self.viewer.invalidate();
+                    }
+                }
+                Event::SentStored(rev, warning) if rev == self.revision => {
+                    if let Some(warning) = warning {
+                        self.error = Some(format!("Email đã được gửi, không gửi lại. Bản sao Đã gửi sẽ tự đồng bộ lại: {warning}"));
+                        self.status = "Đã gửi thư; đang chờ đồng bộ bản sao Đã gửi.".into();
+                    } else {
+                        self.error = None;
+                        self.status = "Đã gửi và lưu bản sao vào Đã gửi.".into();
+                    }
                 }
                 Event::Error(rev, view, error)
                     if rev == self.revision && view == self.view_epoch =>
@@ -651,7 +1213,7 @@ impl MailApp {
                     self.compose_open = true;
                 }
                 ui.add_space(16.0);
-                let height = (ui.available_height() - 162.0).max(80.0);
+                let height = (ui.available_height() - 224.0).max(80.0);
                 egui::ScrollArea::vertical()
                     .id_salt("folder-list")
                     .max_height(height)
@@ -674,11 +1236,27 @@ impl MailApp {
                             muted(ui, "Đang tải thư mục…");
                         }
                     });
+                if let Some((payload, destination)) = ctx.data_mut(|data| {
+                    data.remove_temp::<(DragMail, String)>(egui::Id::new("mail-move-drop"))
+                }) {
+                    if !self.busy
+                        && payload.folder == self.folder
+                        && payload.view == self.view_epoch
+                    {
+                        self.command(Command::Move {
+                            folder: payload.folder,
+                            view: payload.view,
+                            validity: payload.validity,
+                            uids: payload.uids,
+                            destination,
+                        });
+                    }
+                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     if ui
                         .add_sized(
-                            [ui.available_width(), 36.0],
-                            egui::Button::new("Thoát ứng dụng").frame(false),
+                            [ui.available_width(), 40.0],
+                            egui::Button::new("Thoát ứng dụng"),
                         )
                         .clicked()
                     {
@@ -686,13 +1264,16 @@ impl MailApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     let r = ui.add_sized(
-                        [ui.available_width(), 36.0],
-                        egui::Button::new("Cài đặt ứng dụng").frame(false),
+                        [ui.available_width(), 40.0],
+                        egui::Button::new("Cài đặt ứng dụng"),
                     );
                     if r.clicked() {
                         self.open_settings(r.id);
                     }
                     ui.separator();
+                    if self.settings.is_some() {
+                        quota_status(ui, self.quota, &self.quota_notice);
+                    }
                     if let Some(settings) = &self.settings {
                         let name = if settings.display_name.is_empty() {
                             "Tài khoản của bạn"
@@ -836,22 +1417,53 @@ impl MailApp {
                     self.mark_read(true);
                 }
             } else {
-                ui.label(RichText::new(format!("{} đã chọn", self.selected_uids.len())).small());
+                ui.label(
+                    RichText::new(format!("{} đã chọn", self.selected_uids.len()))
+                        .size(15.0)
+                        .strong(),
+                );
                 if ui
                     .add_enabled(
                         !self.busy,
-                        egui::Button::new("Đánh dấu đã đọc").frame(false),
+                        egui::Button::new(RichText::new("Đánh dấu đã đọc").size(15.0))
+                            .min_size(egui::vec2(0.0, 38.0)),
                     )
                     .clicked()
                 {
                     self.mark_read(false);
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Xoá").frame(false))
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(RichText::new("Xoá").size(15.0).color(ERROR))
+                            .min_size(egui::vec2(60.0, 38.0)),
+                    )
                     .clicked()
                 {
                     self.request_delete(self.selected_uids.iter().copied().collect());
                 }
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    ui.menu_button("Di chuyển tới", |ui| {
+                        let targets: Vec<_> = self
+                            .folders
+                            .iter()
+                            .filter(|f| f.selectable && f.path != self.folder && !f.trash)
+                            .cloned()
+                            .collect();
+                        for target in targets {
+                            if ui.button(&target.name).clicked() {
+                                self.command(Command::Move {
+                                    folder: self.folder.clone(),
+                                    view: self.view_epoch,
+                                    validity,
+                                    uids: self.selected_uids.iter().copied().collect(),
+                                    destination: target.path,
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
             }
         });
         ui.add_space(4.0);
@@ -908,6 +1520,32 @@ impl MailApp {
                             mail_row(ui, header, self.selected == Some(header.uid), !self.busy)
                         })
                         .inner;
+                    if r.drag_started() {
+                        r.dnd_set_drag_payload(DragMail {
+                            folder: self.folder.clone(),
+                            view: self.view_epoch,
+                            validity,
+                            uids: if self.selected_uids.contains(&header.uid) {
+                                self.selected_uids.iter().copied().collect()
+                            } else {
+                                vec![header.uid]
+                            },
+                        });
+                    }
+                    if r.dragged() {
+                        egui::show_tooltip_at_pointer(
+                            ui.ctx(),
+                            ui.layer_id(),
+                            r.id.with("drag-label"),
+                            |ui| {
+                                let count = egui::DragAndDrop::payload::<DragMail>(ui.ctx())
+                                    .map_or(1, |p| p.uids.len());
+                                ui.label(format!(
+                                    "Di chuyển {count} thư · thả vào thư mục bên trái"
+                                ));
+                            },
+                        );
+                    }
                     if r.clicked() {
                         self.open_message(header.uid, validity);
                     }
@@ -982,10 +1620,12 @@ impl MailApp {
                         for (index, attachment) in body.attachments.iter().enumerate() {
                             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(self.download_result.is_none(), egui::Button::new("Tải xuống").small()).clicked() {
-                                    self.save_attachment = Some(index);
+                                    self.save_attachment = Some((index, false));
                                 }
                                 muted(ui, &format!("{} KB", attachment.data.len().div_ceil(1024)));
-                                ui.add(egui::Label::new(RichText::new(&attachment.name).small()).truncate());
+                                if ui.add_enabled(self.download_result.is_none(), egui::Button::new(RichText::new(&attachment.name).small().color(PRIMARY)).frame(false).truncate()).on_hover_text("Tải xuống và mở bằng ứng dụng mặc định").clicked() {
+                                    self.save_attachment = Some((index, true));
+                                }
                             });
                         }
                     }
@@ -1155,7 +1795,7 @@ impl MailApp {
         }
         if r.changed() && self.edit.apply_vnpt_preset() {
             self.settings_notice = Some(
-                "Đã tự điền IMAP email.vnpt.vn:993 và SMTP smtp.vnpt.vn:587 (STARTTLS).".into(),
+                "Đã tự điền IMAP email.vnpt.vn:993 và SMTP email.vnpt.vn:587 (STARTTLS).".into(),
             );
         }
         ui.add_space(4.0);
@@ -1323,7 +1963,7 @@ impl MailApp {
         ui.add_enabled_ui(self.settings.is_some(), |ui| {
             ui.checkbox(
                 &mut self.edit.close_to_background,
-                "Bấm X để thu nhỏ và tiếp tục nhận thư",
+                "Bấm X để ẩn vào khay hệ thống và tiếp tục nhận thư",
             );
             ui.checkbox(
                 &mut self.edit.notifications,
@@ -1345,21 +1985,24 @@ impl MailApp {
         ui.add_space(8.0);
         if ui
             .add_enabled(
-                self.shell.is_some() && !self.preview,
-                egui::Button::new("Thử thông báo Windows"),
+                self.settings.is_some(),
+                egui::Button::new("Xem thử thông báo thư mới"),
             )
             .clicked()
         {
-            match self.shell.as_ref().unwrap().notify(
+            let account = self
+                .settings
+                .as_ref()
+                .map(|settings| settings.email.as_str())
+                .unwrap_or_default();
+            self.notifications.push(MailNotice::new(
+                1,
                 "RgMail",
-                "Thông báo thử từ RgMail. Thư mới sẽ xuất hiện tại đây.",
-            ) {
-                Ok(()) => {
-                    self.settings_notice = Some("Đã gửi thông báo thử tới Windows.".into());
-                    self.settings_error = None;
-                }
-                Err(e) => self.settings_error = Some(e.to_string()),
-            }
+                "Thông báo thư mới",
+                account,
+                None,
+            ).with_preview("Thẻ hiển thị người gửi, tiêu đề và một phần nội dung. Bấm để mở thư hoặc bấm × để bỏ qua."));
+            self.settings_notice = Some("Đang hiển thị thông báo mẫu ở góc màn hình.".into());
         }
     }
 
@@ -1373,11 +2016,16 @@ impl MailApp {
                 self.folder = "INBOX".into();
                 self.view_epoch = 0;
                 self.folders = vec![Folder::inbox()];
+                self.folder_cache.clear();
+                self.quota = None;
+                self.quota_notice = "Đang kiểm tra dung lượng…".into();
                 self.selected_uids.clear();
                 self.inbox_unread = 0;
                 self.remote_images = false;
                 self.revision += 1;
                 self.tracker = NewMailTracker::default();
+                self.notifications = Notifications::default();
+                self.notification_target = None;
                 self.snapshot = None;
                 self.body = None;
                 self.selected = None;
@@ -1410,6 +2058,9 @@ impl MailApp {
         match config.persist() {
             Ok(()) => {
                 self.settings = Some(config.clone());
+                if !config.notifications {
+                    self.notifications = Notifications::default();
+                }
                 if reconnect {
                     self.revision += 1;
                     self.busy = true;
@@ -1486,7 +2137,7 @@ impl MailApp {
                 }
                 muted(
                     ui,
-                    "Gửi thư văn bản. Bản này chưa gửi tệp đính kèm hoặc tự lưu vào Sent.",
+                    "Gửi thư văn bản và lưu bản sao vào thư mục Đã gửi. Chưa hỗ trợ gửi tệp đính kèm.",
                 );
             });
         if !open {
@@ -1495,6 +2146,27 @@ impl MailApp {
         if send {
             self.command(Command::Send(self.draft.clone()));
         }
+    }
+}
+
+fn quota_status(ui: &mut egui::Ui, quota: Option<crate::quota::StorageQuota>, notice: &str) {
+    if let Some(quota) = quota {
+        let color = if quota.fraction() >= 0.9 {
+            ERROR
+        } else {
+            PRIMARY
+        };
+        ui.add(
+            egui::ProgressBar::new(quota.fraction())
+                .desired_width(ui.available_width())
+                .desired_height(6.0)
+                .fill(color),
+        )
+        .on_hover_text(quota.detail());
+        ui.add(egui::Label::new(RichText::new(quota.summary()).size(12.0).color(MUTED)).wrap())
+            .on_hover_text(quota.detail());
+    } else {
+        ui.add(egui::Label::new(RichText::new(notice).size(12.0).color(MUTED)).wrap());
     }
 }
 
@@ -1576,8 +2248,27 @@ fn folder_item(
             egui::Sense::hover()
         },
     );
-    if active || response.hovered() {
+    let drop_allowed =
+        enabled && !active && !folder.trash && response.dnd_hover_payload::<DragMail>().is_some();
+    if active || response.hovered() || drop_allowed {
         ui.painter().rect_filled(rect, 4.0, SELECTED);
+    }
+    if drop_allowed {
+        ui.painter().rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(2.0_f32, PRIMARY),
+            egui::StrokeKind::Inside,
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+        if let Some(payload) = response.dnd_release_payload::<DragMail>() {
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new("mail-move-drop"),
+                    ((*payload).clone(), folder.path.clone()),
+                )
+            });
+        }
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -1687,7 +2378,7 @@ fn mail_row(ui: &mut egui::Ui, h: &Header, selected: bool, enabled: bool) -> egu
         frame.response.rect,
         frame.response.id.with(h.uid),
         if enabled {
-            egui::Sense::click()
+            egui::Sense::click_and_drag()
         } else {
             egui::Sense::hover()
         },
@@ -1776,7 +2467,7 @@ impl eframe::App for MailApp {
         if self.background_pending {
             self.background_pending = false;
             if let Some(shell) = &self.shell {
-                if let Err(error) = shell.start_minimized() {
+                if let Err(error) = shell.start_background() {
                     self.shell_error = Some(error.to_string());
                 }
             } else {
@@ -1786,6 +2477,15 @@ impl eframe::App for MailApp {
         self.html_rect = None;
         self.receive();
         self.updater.tick(ctx, !self.preview);
+        if !self.preview {
+            if let Some(update) = &self.updater.available {
+                if self.announced_update.as_deref() != Some(&update.version) {
+                    self.notifications.push(MailNotice::new(1, "Có phiên bản mới", &format!("RgMail {}", update.version), "Cập nhật ứng dụng", None)
+                        .with_preview("Bấm để xem và cập nhật. Ứng dụng chỉ khởi động lại khi không còn thư đang soạn.").for_update());
+                    self.announced_update = Some(update.version.clone());
+                }
+            }
+        }
         if self.updater.ready()
             && !self.busy
             && !self.compose_open
@@ -1809,7 +2509,17 @@ impl eframe::App for MailApp {
         {
             self.download_result = None;
             match result {
-                Ok(path) => self.status = format!("Đã lưu tệp: {}", path.display()),
+                Ok((path, open)) => {
+                    self.status = format!("Đã lưu tệp: {}", path.display());
+                    if open && !self.preview {
+                        if let Err(error) = platform::open_attachment(&path) {
+                            self.error = Some(format!(
+                                "Đã tải tệp nhưng chưa mở được: {error:#}. Tệp: {}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
                 Err(error) => self.error = Some(error),
             }
         }
@@ -1833,9 +2543,29 @@ impl eframe::App for MailApp {
             self.exiting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        let position = self.shell.as_ref().and_then(|shell| {
+            shell.notification_position(ctx.pixels_per_point(), self.notifications.size(ctx))
+        });
+        match self.notifications.show(ctx, position) {
+            Some(NoticeAction::Open(target)) => {
+                if let Some(shell) = &self.shell {
+                    shell.restore();
+                }
+                self.notification_target = Some(target);
+            }
+            Some(NoticeAction::OpenUpdate) => {
+                if let Some(shell) = &self.shell {
+                    shell.restore();
+                }
+                self.open_settings(egui::Id::new("update-notification"));
+                self.settings_tab = SettingsTab::Application;
+            }
+            _ => {}
+        }
+        self.follow_notification();
         if ctx.input(|i| i.viewport().close_requested())
             && !self.exiting
-            && !self.preview
+            && (!self.preview || std::env::args().any(|arg| arg == "--preview-tray"))
             && self
                 .settings
                 .as_ref()
@@ -1843,10 +2573,15 @@ impl eframe::App for MailApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if let Some(shell) = &self.shell {
-                shell.minimize();
+                shell.hide_to_tray();
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
+        }
+        if self.shell.as_ref().is_some_and(|shell| shell.hidden()) {
+            let _ = self.viewer.sync(frame, None);
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
         }
         egui::TopBottomPanel::bottom("status")
             .frame(

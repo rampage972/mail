@@ -61,9 +61,10 @@ fn main() {
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("rgmail.ico");
     fs::write(&path, ico).expect("write icon");
     winresource::WindowsResource::new()
-        .set_icon(path.to_str().unwrap())
+        .set_icon_with_id(path.to_str().unwrap(), "101")
         .set("ProductName", "RgMail")
         .set("FileDescription", "RgMail IMAP client")
+        .append_rc_content("STRINGTABLE\nBEGIN\n100 \"RgMail\"\nEND\n")
         .compile()
         .expect("compile Windows resources");
 }

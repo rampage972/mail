@@ -22,6 +22,7 @@ pub struct Header {
     pub unread: bool,
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub folder: String,
     pub headers: Vec<Header>,
@@ -57,6 +58,7 @@ pub struct Folder {
     pub parent: Option<String>,
     pub selectable: bool,
     pub trash: bool,
+    pub sent: bool,
 }
 
 impl Folder {
@@ -68,6 +70,7 @@ impl Folder {
             parent: None,
             selectable: true,
             trash: false,
+            sent: false,
         }
     }
 }
@@ -101,6 +104,7 @@ pub fn folders<T: std::io::Read + std::io::Write>(
             Folder {
                 path: if name.name().eq_ignore_ascii_case("INBOX") { "INBOX".into() } else { name.name().into() },
                 trash: title == "Thùng rác",
+                sent: attributes.split_whitespace().any(|attribute| attribute == "\\sent"),
                 name: display_text(&title),
                 parent: folder_parent(name.name(), name.delimiter()),
                 depth: name
@@ -134,6 +138,7 @@ pub fn folders<T: std::io::Read + std::io::Write>(
                     parent: folder_parent(parent, Some(delimiter)),
                     selectable: false,
                     trash: false,
+                    sent: false,
                 });
             }
             path = parent;
@@ -163,7 +168,18 @@ fn folder_title(path: &str, leaf: &str, flags: &str) -> String {
         return "Hộp thư đến".into();
     }
     let lower = leaf.to_lowercase();
-    if flags.contains("\\sent") || ["sent", "sent items", "sent messages"].contains(&lower.as_str())
+    if flags.contains("\\sent")
+        || [
+            "sent",
+            "sent items",
+            "sent messages",
+            "sent mail",
+            "sentmail",
+            "đã gửi",
+            "thư đã gửi",
+            "mục đã gửi",
+        ]
+        .contains(&lower.as_str())
     {
         "Đã gửi".into()
     } else if flags.contains("\\drafts") || ["drafts", "draft"].contains(&lower.as_str()) {
@@ -263,7 +279,7 @@ pub struct Draft {
     pub text: String,
 }
 
-pub fn connect(settings: &Settings) -> Result<Session> {
+pub(crate) fn connect_tls(settings: &Settings) -> Result<TlsStream<TcpStream>> {
     let host = settings.imap_host.trim();
     let addresses: Vec<_> = (host, settings.imap_port)
         .to_socket_addrs()
@@ -282,7 +298,11 @@ pub fn connect(settings: &Settings) -> Result<Session> {
     let tls = TlsConnector::new()?
         .connect(host, stream)
         .context("Kết nối TLS thất bại. Kiểm tra chứng chỉ máy chủ.")?;
-    let mut client = imap::Client::new(tls);
+    Ok(tls)
+}
+
+pub fn connect(settings: &Settings) -> Result<Session> {
+    let mut client = imap::Client::new(connect_tls(settings)?);
     client
         .read_greeting()
         .context("Máy chủ không trả lời IMAP")?;
@@ -397,6 +417,21 @@ pub fn mark_read<T: std::io::Read + std::io::Write>(
     Ok(uids.len())
 }
 
+/// Move selected UIDs safely, retaining the source when the server cannot expunge only those UIDs.
+pub fn move_messages<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    folder: &str,
+    validity: u32,
+    selected: &[u32],
+    destination: &str,
+) -> Result<usize> {
+    if destination == folder || destination.is_empty() || destination.chars().any(char::is_control)
+    {
+        bail!("Chọn một thư mục đích khác hợp lệ.");
+    }
+    delete(session, folder, validity, selected, Some(destination))
+}
+
 /// Move selected messages to Trash, or expunge only those UIDs in Trash.
 /// Never use plain EXPUNGE: it could remove other clients' deleted messages.
 pub fn delete<T: std::io::Read + std::io::Write>(
@@ -474,6 +509,118 @@ pub fn read(session: &mut Session, folder: &str, validity: u32, uid: u32) -> Res
     Ok(body)
 }
 
+/// Fetch a small message prefix without setting \Seen or downloading whole attachments.
+pub fn notification_preview<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    validity: u32,
+    uid: u32,
+) -> Result<String> {
+    verify_mailbox(session, "INBOX", validity)?;
+    let messages = session.uid_fetch(uid.to_string(), "BODY.PEEK[]<0.16384>")?;
+    let raw = messages
+        .iter()
+        .find(|message| message.uid == Some(uid))
+        .and_then(|message| message.body())
+        .context("Không có bản xem trước thư")?;
+    preview_from_raw(raw)
+}
+
+fn decoded_text(mail: &mailparse::ParsedMail<'_>) -> Result<String> {
+    let bytes = mail.get_body_raw()?;
+    let charset = mail.ctype.charset.to_ascii_lowercase();
+    // Some senders emit UTF-8 bytes with missing/default ASCII or Western headers.
+    // Prefer losslessly valid UTF-8 in that case; preserve other declared encodings.
+    if [
+        "us-ascii",
+        "ascii",
+        "iso-8859-1",
+        "latin1",
+        "windows-1252",
+        "utf-8",
+        "utf8",
+    ]
+    .contains(&charset.as_str())
+    {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            return Ok(display_text(text));
+        }
+    }
+    Ok(display_text(&mail.get_body()?))
+}
+
+fn preview_from_raw(raw: &[u8]) -> Result<String> {
+    fn text_part(mail: &mailparse::ParsedMail<'_>, kind: &str, truncated: bool) -> Option<String> {
+        let disposition = mail.get_content_disposition();
+        if disposition.disposition == mailparse::DispositionType::Attachment
+            || disposition.params.contains_key("filename")
+            || mail.ctype.params.contains_key("name")
+        {
+            return None;
+        }
+        if mail.ctype.mimetype == kind {
+            if truncated
+                && [
+                    "us-ascii",
+                    "ascii",
+                    "iso-8859-1",
+                    "latin1",
+                    "windows-1252",
+                    "utf-8",
+                    "utf8",
+                ]
+                .contains(&mail.ctype.charset.to_ascii_lowercase().as_str())
+            {
+                use base64::Engine;
+                let bytes = mail.get_body_raw().ok().or_else(|| {
+                    if let mailparse::body::Body::Base64(body) = mail.get_body_encoded() {
+                        let mut encoded: Vec<_> = body
+                            .get_raw()
+                            .iter()
+                            .copied()
+                            .filter(|byte| !byte.is_ascii_whitespace())
+                            .collect();
+                        encoded.truncate(encoded.len() / 4 * 4);
+                        base64::engine::general_purpose::STANDARD
+                            .decode(&encoded)
+                            .ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bytes) = bytes {
+                    let end = match std::str::from_utf8(&bytes) {
+                        Ok(_) => bytes.len(),
+                        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                        Err(_) => 0,
+                    };
+                    if end > 0 && !bytes[..end].contains(&0) {
+                        return std::str::from_utf8(&bytes[..end]).ok().map(display_text);
+                    }
+                }
+            }
+            return decoded_text(mail).ok();
+        }
+        mail.subparts
+            .iter()
+            .find_map(|part| text_part(part, kind, truncated))
+    }
+    let mail = mailparse::parse_mail(raw)?;
+    let text = text_part(&mail, "text/plain", raw.len() >= 16384)
+        .or_else(|| {
+            text_part(&mail, "text/html", raw.len() >= 16384).map(|html| {
+                let html = crate::html_mail::sanitize(&html);
+                html2text::from_read(html.as_bytes(), 120).unwrap_or_default()
+            })
+        })
+        .unwrap_or_default();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut result: String = text.chars().take(220).collect();
+    if text.chars().count() > 220 {
+        result.push('…');
+    }
+    Ok(result)
+}
+
 fn extract_parts(
     mail: &mailparse::ParsedMail<'_>,
     plain: &mut Vec<String>,
@@ -521,7 +668,7 @@ fn extract_parts(
         return Ok(());
     }
     if mail.subparts.is_empty() {
-        if let Ok(text) = mail.get_body() {
+        if let Ok(text) = decoded_text(mail) {
             match mail.ctype.mimetype.as_str() {
                 "text/plain" => plain.push(text),
                 "text/html" => html.push(text),
@@ -580,12 +727,8 @@ fn parse_body(uid: u32, raw: &[u8]) -> Result<Body> {
     })
 }
 
-pub fn send(settings: &Settings, draft: &Draft) -> Result<()> {
-    use lettre::{transport::smtp::authentication::Credentials, Message, SmtpTransport, Transport};
-    if settings.smtp_host.trim().is_empty() {
-        bail!("Thiết lập máy chủ SMTP trước khi gửi thư.");
-    }
-    let mut builder = Message::builder().from(lettre::message::Mailbox::new(
+pub fn outgoing_message(settings: &Settings, draft: &Draft) -> Result<lettre::Message> {
+    let mut builder = lettre::Message::builder().from(lettre::message::Mailbox::new(
         (!settings.display_name.is_empty()).then(|| settings.display_name.clone()),
         settings.email.parse()?,
     ));
@@ -602,7 +745,18 @@ pub fn send(settings: &Settings, draft: &Draft) -> Result<()> {
     if count == 0 {
         bail!("Nhập ít nhất một người nhận.");
     }
-    let message = builder.subject(&draft.subject).body(draft.text.clone())?;
+    Ok(builder
+        .message_id(None)
+        .subject(&draft.subject)
+        .body(draft.text.clone())?)
+}
+
+pub fn send(settings: &Settings, draft: &Draft) -> Result<crate::sent_store::SentCopy> {
+    use lettre::{transport::smtp::authentication::Credentials, SmtpTransport, Transport};
+    if settings.smtp_host.trim().is_empty() {
+        bail!("Thiết lập máy chủ SMTP trước khi gửi thư.");
+    }
+    let message = outgoing_message(settings, draft)?;
     let password = settings.password()?;
     let transport = if settings.smtp_starttls {
         SmtpTransport::starttls_relay(settings.smtp_host.trim())?
@@ -616,10 +770,63 @@ pub fn send(settings: &Settings, draft: &Draft) -> Result<()> {
         password.to_string(),
     ))
     .build();
-    transport
-        .send(&message)
-        .context("Gửi SMTP thất bại; kiểm tra SMTP hoặc liên hệ quản trị mail")?;
-    Ok(())
+    crate::sent_store::stage_and_send(
+        &crate::sent_store::directory(settings)?,
+        &message,
+        |message| {
+            transport
+                .send(message)
+                .context("Gửi SMTP thất bại; kiểm tra SMTP hoặc liên hệ quản trị mail")?;
+            Ok(())
+        },
+    )
+}
+
+pub fn sent_folder(folders: &[Folder]) -> Option<&Folder> {
+    folders
+        .iter()
+        .find(|folder| folder.selectable && folder.sent)
+        .or_else(|| {
+            folders
+                .iter()
+                .find(|folder| folder.selectable && folder.name == "Đã gửi")
+        })
+}
+
+pub fn archive_sent<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    folders: &[Folder],
+    raw: &[u8],
+) -> Result<String> {
+    let destination = if let Some(folder) = sent_folder(folders) {
+        folder.path.clone()
+    } else {
+        session.create("Sent")?;
+        "Sent".into()
+    };
+    if destination.chars().any(char::is_control) {
+        bail!("Tên thư mục Đã gửi không hợp lệ");
+    }
+    let parsed = mailparse::parse_mail(raw)?;
+    let id = parsed
+        .headers
+        .get_first_value("Message-ID")
+        .context("Thiếu Message-ID để lưu thư đã gửi")?;
+    if id.chars().any(char::is_control) {
+        bail!("Message-ID không hợp lệ");
+    }
+    session.select(&destination)?;
+    let escaped_id = id.replace('\\', "\\\\").replace('"', "\\\"");
+    // Servers such as Gmail may already save SMTP submissions. Also makes retrying
+    // an APPEND whose response was lost safe without re-sending the email.
+    if session
+        .uid_search(format!("HEADER Message-ID \"{escaped_id}\""))?
+        .is_empty()
+    {
+        let escaped = destination.replace('\\', "\\\\").replace('"', "\\\"");
+        session.append_with_flags(escaped, raw, &[Flag::Seen])?;
+    }
+    Ok(destination)
 }
 
 #[cfg(test)]
@@ -629,6 +836,58 @@ mod protocol_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn utf8_body_with_missing_or_wrong_western_charset_renders_vietnamese() {
+        for header in [
+            "Content-Type: text/plain",
+            "Content-Type: text/plain; charset=iso-8859-1",
+            "Content-Type: text/plain; charset=windows-1252",
+        ] {
+            let raw = format!("{header}\r\n\r\nCái mail");
+            assert_eq!(parse_body(1, raw.as_bytes()).unwrap().text, "Cái mail");
+        }
+        let raw = b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\nCaf\xe9";
+        assert_eq!(parse_body(1, raw).unwrap().text, "Café");
+        let raw = "Content-Type: text/html; charset=iso-8859-1\r\n\r\n<p>Cái mail</p>";
+        let body = parse_body(1, raw.as_bytes()).unwrap();
+        assert!(body.html.unwrap().contains("Cái mail"));
+        assert!(body.text.contains("Cái mail"));
+    }
+
+    #[test]
+    fn base64_utf8_and_decomposed_vietnamese_are_decoded_before_display() {
+        use base64::Engine;
+        use unicode_normalization::UnicodeNormalization;
+        let text: String = "Cái mail — Nguyễn".nfd().collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let raw = format!("Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: base64\r\n\r\n{encoded}");
+        assert_eq!(
+            parse_body(1, raw.as_bytes()).unwrap().text,
+            "Cái mail — Nguyễn"
+        );
+    }
+
+    #[test]
+    fn notification_excerpt_ignores_attachment_text_and_limits_length() {
+        let raw = format!("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=secret.txt\r\n\r\nSECRET\r\n--x\r\nContent-Type: text/plain\r\n\r\n{}\r\n--x--\r\n", "Cái mail dài ".repeat(60));
+        let preview = preview_from_raw(raw.as_bytes()).unwrap();
+        assert!(!preview.contains("SECRET"));
+        assert!(preview.starts_with("Cái mail dài"));
+        assert!(preview.ends_with('…'));
+        assert!(preview.chars().count() <= 221);
+    }
+
+    #[test]
+    fn truncated_base64_and_utf8_prefixes_still_produce_readable_excerpts() {
+        use base64::Engine;
+        let text = "Cái mail dài — nội dung tiếng Việt. ".repeat(2000);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        for raw in [format!("Content-Type: text/plain\r\n\r\n{text}"), format!("Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: base64\r\n\r\n{encoded}")] {
+            let preview = preview_from_raw(&raw.as_bytes()[..16384]).unwrap();
+            assert!(preview.starts_with("Cái mail dài — nội dung tiếng Việt."));
+            assert!(preview.chars().count() <= 221);
+        }
+    }
     #[test]
     fn vietnamese_display_text_is_composed_without_changing_identifiers() {
         use unicode_normalization::UnicodeNormalization;
