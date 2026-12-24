@@ -13,6 +13,8 @@ using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Text;
 public static class RgMailProbe {
+    [DllImport("user32.dll", EntryPoint="SendMessageW")] public static extern IntPtr MenuHandle(IntPtr window, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetMenuStringW(IntPtr menu, uint item, StringBuilder text, int length, uint flags);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
@@ -324,15 +326,37 @@ try {
         if ([RgMailProbe]::GetForegroundWindow() -ne $window) { [RgMailProbe]::SwitchToThisWindow($window, $true) }
         [RgMailProbe]::MoveWindow($window, 50, 50, 1196, 799, $true) | Out-Null
         Start-Sleep -Seconds 1
-        if ([RgMailProbe]::GetForegroundWindow() -ne $window) {
+        if ($Scenario -ne 'sidebar-tray' -and [RgMailProbe]::GetForegroundWindow() -ne $window) {
             $foreground=[RgMailProbe]::GetForegroundWindow(); $owner=[uint32]0
             [RgMailProbe]::GetWindowThreadProcessId($foreground,[ref]$owner) | Out-Null
             Write-Output "Preview target=$window process=$($appProcess.Id); foreground=$foreground owner=$owner"
             [RgMailProbe]::Inspect($appProcess.Id) | Write-Output
             throw 'Preview is not foreground; screen capture cancelled.'
         }
-        Save-MailWindow $window $Scenario
-        if ($Scenario -eq 'compose') {
+        if ($Scenario -ne 'sidebar-tray') { Save-MailWindow $window $Scenario }
+        if ($Scenario -eq 'sidebar-tray') {
+            (Find-MailControl $window '◀').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $null = Find-MailControl $window '▶'
+            (Find-MailControl $window '▶').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $null = Find-MailControl $window 'Soạn thư'
+            # Simulate the tray callback on the preview HWND only.
+            [RgMailProbe]::PostMessage($window, 0x8015, [IntPtr]1, [IntPtr]0x205) | Out-Null
+            Start-Sleep -Milliseconds 500
+            $root = [System.Windows.Automation.AutomationElement]::RootElement
+            $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $appProcess.Id)
+            $menu = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $condition) |
+                Where-Object { $_.Current.ClassName -eq '#32768' } | Select-Object -First 1
+            if (-not $menu) { throw 'Preview tray menu missing' }
+            $popup = [IntPtr]$menu.Current.NativeWindowHandle
+            $handle = [RgMailProbe]::MenuHandle($popup, 0x1e1, [IntPtr]::Zero, [IntPtr]::Zero)
+            $label = New-Object System.Text.StringBuilder 128
+            [RgMailProbe]::GetMenuStringW($handle, 2, $label, 128, 0x400) | Out-Null
+            if ($label.ToString() -ne 'Kiểm tra cập nhật') { throw "Unexpected menu item: $label" }
+            [RgMailProbe]::PostMessage($popup, 0x102, [IntPtr]0x6b, [IntPtr]1) | Out-Null
+            $null = Find-MailControl $window 'Phiên bản & cập nhật'
+            Write-Output 'Update settings visible'
+            Write-Output 'Sidebar toggles and tray update settings OK'
+        } elseif ($Scenario -eq 'compose') {
             Click-MailControl $window 'Soạn thư'
             $null = Find-MailControl $window 'Cc — Bản sao'
             $null = Find-MailControl $window 'Bcc — Bản sao ẩn'

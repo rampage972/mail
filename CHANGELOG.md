@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.9
+
+- Keep the folder sidebar stable after toggling it and restore the last expanded width.
+- Check for updates from the Windows tray menu and show the result in application settings.
+
 ## 0.2.8
 
 - Clear the reader immediately when switching messages and show only the latest selection after loading.

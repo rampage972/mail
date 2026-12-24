@@ -232,6 +232,20 @@ mod interaction_tests {
     }
 
     #[test]
+    fn preview_tray_update_preserves_edits_and_skips_network() {
+        let mut app = preview_app();
+        let ctx = egui::Context::default();
+        app.draft.subject = "Unsent".into();
+        app.check_update_from_tray(&ctx);
+        assert!(app.settings_open && app.settings_tab == SettingsTab::Application);
+        app.edit.display_name = "Unsaved".into();
+        app.check_update_from_tray(&ctx);
+        assert_eq!(app.edit.display_name, "Unsaved");
+        assert_eq!(app.draft.subject, "Unsent");
+        assert!(!app.updater.busy && !app.updater.ready());
+    }
+
+    #[test]
     fn folder_sidebar_drags_closed_and_open() {
         let mut app = preview_app();
         let ctx = egui::Context::default();
@@ -271,6 +285,30 @@ mod interaction_tests {
             frame(vec![button(finish, false)]);
             width = frame(vec![]);
             assert!((width - expected).abs() < 2.0, "sidebar width {width}");
+        }
+        // Toggle repeatedly after resizing and leave the pointer stationary.
+        for scale in [1.0, 1.25, 1.5] {
+            ctx.set_pixels_per_point(scale);
+            frame(vec![]);
+            for (x, expected) in [(205.0, 72.0), (36.0, 240.0)] {
+                let pos = egui::pos2(x, 32.0);
+                frame(vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                for _ in 0..20 {
+                    width = frame(vec![]);
+                    assert!(
+                        (width - expected).abs() < 1.0,
+                        "scale {scale}, width {width}"
+                    );
+                }
+            }
         }
     }
 
@@ -560,6 +598,9 @@ pub struct MailApp {
     save_attachment: Option<(usize, bool)>,
     download_result: Option<Receiver<Result<(std::path::PathBuf, bool), String>>>,
     delete_confirmation: Option<Command>,
+    sidebar_width: Option<f32>,
+    sidebar_collapsed: bool,
+    focus_updates: bool,
     logo: egui::TextureHandle,
 }
 
@@ -659,6 +700,9 @@ impl MailApp {
             save_attachment: None,
             download_result: None,
             delete_confirmation: None,
+            sidebar_width: None,
+            sidebar_collapsed: false,
+            focus_updates: false,
             logo,
         };
         if preview {
@@ -1358,29 +1402,64 @@ impl MailApp {
         }
     }
 
+    fn check_update_from_tray(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            self.open_settings(egui::Id::new("tray-update"));
+        }
+        self.settings_tab = SettingsTab::Application;
+        self.settings_focus = false;
+        self.focus_updates = true;
+        if !self.preview && !self.updater.ready() {
+            self.updater.check(ctx);
+        }
+    }
+
     fn sidebar(&mut self, ctx: &egui::Context, compact: bool) {
         let default_width = if compact { 176.0 } else { 208.0 };
         const COLLAPSED: f32 = 72.0;
-        let mut resize_to = None;
-        let panel = egui::SidePanel::left("sidebar")
-            .default_width(default_width)
-            .width_range(COLLAPSED..=300.0)
-            .resizable(true)
+        const MIN_EXPANDED: f32 = 176.0;
+        let width = if self.sidebar_collapsed {
+            COLLAPSED
+        } else {
+            self.sidebar_width.unwrap_or(default_width)
+        };
+        egui::SidePanel::left("sidebar")
+            .exact_width(width)
+            .resizable(false)
             .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(16.0))
             .show(ctx, |ui| {
-                let width = ui.available_width();
-                ui.set_min_width(width);
-                if width < 140.0 {
+                // Only pointer gestures change the width. Layout measurements can
+                // fluctuate with DPI rounding and must never trigger another resize.
+                let mut edge = ui.max_rect().expand(16.0);
+                edge.set_left(edge.right() - 8.0);
+                let drag = ui
+                    .interact(edge, ui.id().with("folder-resize"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if drag.hovered() || drag.dragged() {
+                    ui.painter().vline(
+                        edge.right() - 1.0,
+                        edge.y_range(),
+                        egui::Stroke::new(2.0_f32, PRIMARY),
+                    );
+                }
+                if drag.dragged() || drag.drag_stopped() {
+                    if let Some(pos) = drag.interact_pointer_pos() {
+                        let requested = pos.x - (edge.right() - width);
+                        self.sidebar_collapsed = requested < MIN_EXPANDED - 16.0;
+                        if !self.sidebar_collapsed {
+                            self.sidebar_width = Some(requested.clamp(MIN_EXPANDED, 300.0));
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                if width == COLLAPSED {
                     if ui
-                        .add_sized([28.0, 32.0], egui::Button::new("▶"))
+                        .add_sized([40.0, 32.0], egui::Button::new("▶"))
                         .on_hover_text("Mở rộng thanh thư mục")
                         .clicked()
                     {
-                        resize_to = Some(default_width);
-                    } else if !ctx.input(|i| i.pointer.primary_down())
-                        && width > COLLAPSED - 32.0 + 0.5
-                    {
-                        resize_to = Some(COLLAPSED);
+                        self.sidebar_collapsed = false;
+                        ctx.request_repaint();
                     }
                     return;
                 }
@@ -1393,7 +1472,8 @@ impl MailApp {
                             .on_hover_text("Thu gọn thanh thư mục")
                             .clicked()
                         {
-                            resize_to = Some(COLLAPSED);
+                            self.sidebar_collapsed = true;
+                            ctx.request_repaint();
                         }
                     });
                 });
@@ -1490,17 +1570,6 @@ impl MailApp {
                     }
                 });
             });
-        if let Some(width) = resize_to {
-            let mut rect = panel.response.rect;
-            rect.set_width(width);
-            ctx.data_mut(|data| {
-                data.insert_persisted(
-                    egui::Id::new("sidebar"),
-                    egui::containers::panel::PanelState { rect },
-                )
-            });
-            ctx.request_repaint();
-        }
     }
 
     fn inbox_content(&mut self, ui: &mut egui::Ui) {
@@ -2072,6 +2141,9 @@ impl MailApp {
     }
 
     fn application_form(&mut self, ui: &mut egui::Ui) {
+        if std::mem::take(&mut self.focus_updates) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
         section(
             ui,
             "Phiên bản & cập nhật",
@@ -2812,16 +2884,19 @@ impl eframe::App for MailApp {
                 Err(e) => self.shell_error = Some(e.to_string()),
             }
         }
-        let (show, sync, exit) = platform::actions();
-        if show {
+        let actions = platform::actions();
+        if actions.show || actions.check_update {
             if let Some(shell) = &self.shell {
                 shell.restore();
             }
         }
-        if sync && self.settings.is_some() {
+        if actions.check_update {
+            self.check_update_from_tray(ctx);
+        }
+        if actions.sync && self.settings.is_some() {
             self.command(Command::Refresh);
         }
-        if exit {
+        if actions.exit {
             self.exiting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

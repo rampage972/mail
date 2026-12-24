@@ -27,6 +27,7 @@ pub const APP_ID: &str = "Local.RgMail";
 static REPAINT: OnceLock<egui::Context> = OnceLock::new();
 static SHOW: AtomicBool = AtomicBool::new(false);
 static SYNC: AtomicBool = AtomicBool::new(false);
+static CHECK_UPDATE: AtomicBool = AtomicBool::new(false);
 static EXIT: AtomicBool = AtomicBool::new(false);
 static RESTART: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
@@ -446,6 +447,7 @@ unsafe extern "system" fn subclass(
                 if let Ok(menu) = CreatePopupMenu() {
                     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Mở RgMail"));
                     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Đồng bộ ngay"));
+                    let _ = AppendMenuW(menu, MF_STRING, 4, w!("Kiểm tra cập nhật"));
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(menu, MF_STRING, 3, w!("Thoát ứng dụng"));
                     let mut point = POINT::default();
@@ -464,6 +466,7 @@ unsafe extern "system" fn subclass(
                     match selected {
                         1 => SHOW.store(true, Ordering::Relaxed),
                         2 => SYNC.store(true, Ordering::Relaxed),
+                        4 => CHECK_UPDATE.store(true, Ordering::Relaxed),
                         3 => EXIT.store(true, Ordering::Relaxed),
                         _ => {}
                     }
@@ -667,12 +670,20 @@ impl Drop for Shell {
     }
 }
 
-pub fn actions() -> (bool, bool, bool) {
-    (
-        SHOW.swap(false, Ordering::Relaxed),
-        SYNC.swap(false, Ordering::Relaxed),
-        EXIT.swap(false, Ordering::Relaxed),
-    )
+pub struct TrayActions {
+    pub show: bool,
+    pub sync: bool,
+    pub check_update: bool,
+    pub exit: bool,
+}
+
+pub fn actions() -> TrayActions {
+    TrayActions {
+        show: SHOW.swap(false, Ordering::Relaxed),
+        sync: SYNC.swap(false, Ordering::Relaxed),
+        check_update: CHECK_UPDATE.swap(false, Ordering::Relaxed),
+        exit: EXIT.swap(false, Ordering::Relaxed),
+    }
 }
 
 #[cfg(test)]
