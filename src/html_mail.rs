@@ -3,7 +3,10 @@
 use anyhow::Result;
 use base64::Engine;
 use eframe::egui;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use wry::WebViewBuilderExtWindows;
 pub type MessageKey = (u64, u64, u32, bool, bool);
 pub type RenderTarget<'a> = (egui::Rect, f32, MessageKey, &'a str);
@@ -47,6 +50,7 @@ pub struct Viewer {
     view: Option<wry::WebView>,
     key: Option<MessageKey>,
     visible: bool,
+    loading: Rc<Cell<bool>>,
     last_bounds: Option<(i32, i32, u32, u32)>,
     failed: bool,
     document_url: Rc<RefCell<String>>,
@@ -59,7 +63,12 @@ impl Viewer {
         self.failed = false;
         self.error = None;
     }
-    pub fn sync(&mut self, parent: &eframe::Frame, target: Option<RenderTarget<'_>>) -> Result<()> {
+    pub fn sync(
+        &mut self,
+        ctx: &egui::Context,
+        parent: &eframe::Frame,
+        target: Option<RenderTarget<'_>>,
+    ) -> Result<()> {
         let Some((rect, scale, key, html)) = target else {
             if self.visible {
                 if let Some(view) = &self.view {
@@ -97,13 +106,22 @@ impl Viewer {
         };
         let result = (|| -> Result<()> {
             if self.key != Some(key) || self.view.is_none() {
+                // NavigateToString is asynchronous. Never expose the previous document
+                // and serialize loads so an older completion cannot reveal a newer request.
+                if self.visible {
+                    self.view.as_ref().unwrap().set_visible(false)?;
+                    self.visible = false;
+                }
+                if self.loading.get() {
+                    return Ok(());
+                }
                 let content = document(html, key.3, key.4);
                 // Some WebView2 runtimes report NavigateToString as a data URL,
                 // others as about:blank. Trust only the document we generated.
                 *self.document_url.borrow_mut() = document_url(&content);
-                if let Some(view) = &self.view {
-                    view.load_html(&content)?;
-                } else {
+                if self.view.is_none() {
+                    let loading = self.loading.clone();
+                    let repaint = ctx.clone();
                     let trusted = self.document_url.clone();
                     self.view = Some(
                         wry::WebViewBuilder::new()
@@ -114,6 +132,13 @@ impl Viewer {
                             .with_incognito(true)
                             .with_devtools(false)
                             .with_focused(false)
+                            .with_visible(false)
+                            .with_on_page_load_handler(move |event, _| {
+                                if matches!(event, wry::PageLoadEvent::Finished) {
+                                    loading.set(false);
+                                    repaint.request_repaint();
+                                }
+                            })
                             .with_bounds(bounds)
                             .with_navigation_handler(move |url| {
                                 if is_document_navigation(&url, &trusted.borrow()) {
@@ -129,22 +154,25 @@ impl Viewer {
                             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                             .build_as_child(parent)?,
                     );
-                    self.view.as_ref().unwrap().load_html(&content)?;
                 }
+                self.loading.set(true);
+                self.view.as_ref().unwrap().load_html(&content)?;
+                self.key = Some(key);
             }
             let view = self.view.as_ref().unwrap();
             if self.last_bounds != Some(physical) {
                 view.set_bounds(bounds)?;
                 self.last_bounds = Some(physical);
             }
-            if !self.visible {
+            if !self.visible && !self.loading.get() {
                 view.set_visible(true)?;
                 self.visible = true;
             }
             Ok(())
         })();
-        self.key = Some(key);
         if let Err(error) = result {
+            self.key = Some(key);
+            self.loading.set(false);
             self.error = Some(error.to_string());
             self.failed = true;
             if let Some(view) = &self.view {

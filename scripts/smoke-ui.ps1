@@ -381,6 +381,12 @@ try {
             Start-Sleep -Seconds 8
             Save-MailWindow $window 'reader'
             Assert-FormattedMail 'reader'
+            Click-MailControl $window 'Lịch công việc; Nhắc lịch: họp nhóm lúc 09:00 ngày mai; Đã đọc'
+            $null = Find-MailControl $window 'Nhắc lịch: họp nhóm lúc 09:00 ngày mai'
+            Click-MailControl $window 'Mai Nguyễn; Kế hoạch cho tuần làm việc mới; Đã đọc'
+            Start-Sleep -Milliseconds 750
+            Save-MailWindow $window 'reader-switched'
+            Assert-FormattedMail 'reader-switched'
             Click-MailControl $window 'Văn bản'
             Save-MailWindow $window 'plain'
             if ([RgMailProbe]::InspectChildren($window) -match 'class=WRY_WEBVIEW visible=True') { throw 'HTML viewer still visible in text mode.' }

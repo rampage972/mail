@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.8
+
+- Clear the reader immediately when switching messages and show only the latest selection after loading.
+- Drag the folder sidebar edge to resize or collapse it, or use the arrow to toggle it.
+
 ## 0.2.7
 
 - Add Cc and private Bcc recipients, including multiple addresses and recipient validation.

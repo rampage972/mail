@@ -211,6 +211,70 @@ mod interaction_tests {
     }
 
     #[test]
+    fn late_body_cannot_replace_the_latest_selection() {
+        let mut app = preview_app();
+        app.open_message(105, 1);
+        let old = app.body.take().unwrap();
+        app.open_message(104, 1);
+        assert!(app.body.is_some());
+        app.busy = true;
+        app.open_message(105, 1);
+        app.open_message(103, 1);
+        assert!(app.body.is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.rx = rx;
+        app.busy = false;
+        app.start_pending_read();
+        tx.send(Event::Body(app.revision, app.view_epoch, old))
+            .unwrap();
+        app.receive();
+        assert_eq!(app.body.as_ref().unwrap().uid, 103);
+    }
+
+    #[test]
+    fn folder_sidebar_drags_closed_and_open() {
+        let mut app = preview_app();
+        let ctx = egui::Context::default();
+        ui::setup(&ctx);
+        let mut frame = |events| {
+            let mut width = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1180.0, 760.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.sidebar(ctx, false);
+                    width = ctx.available_rect().left();
+                },
+            );
+            width
+        };
+        let mut width = frame(vec![]);
+        for (end, expected) in [(110.0, 72.0), (240.0, 240.0)] {
+            let start = egui::pos2(width, 250.0);
+            let finish = egui::pos2(end, 250.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(start)]);
+            frame(vec![button(start, true)]);
+            frame(vec![egui::Event::PointerMoved(finish)]);
+            frame(vec![]);
+            frame(vec![button(finish, false)]);
+            width = frame(vec![]);
+            assert!((width - expected).abs() < 2.0, "sidebar width {width}");
+        }
+    }
+
+    #[test]
     fn compact_sidebar_displays_remaining_quota_inside_viewport() {
         let mut app = preview_app();
         let ctx = egui::Context::default();
@@ -465,6 +529,7 @@ pub struct MailApp {
     body: Option<Body>,
     selected: Option<u32>,
     busy: bool,
+    pending_read: Option<MessageTarget>,
     error: Option<String>,
     status: String,
     shell: Option<platform::Shell>,
@@ -545,6 +610,7 @@ impl MailApp {
             settings_notice: None,
             startup_enabled: startup_state.as_ref().copied().unwrap_or(false),
             startup_error: startup_state.err().map(|e| e.to_string()),
+            pending_read: None,
             busy: settings.is_some() && !preview,
             background_pending: settings.is_some() && std::env::args().any(|a| a == "--background"),
             settings,
@@ -751,7 +817,7 @@ impl MailApp {
                     .and_then(|s| s.headers.iter().find(|h| h.uid == uid))
                 {
                     self.body = Some(Body { uid, from: h.from.clone(), to: "hello@example.com".into(), subject: h.subject.clone(), date: h.date.clone(),
-                        text: "Chào bạn,\n\nĐây là nội dung minh họa để kiểm tra giao diện RgMail. Không có kết nối tới máy chủ và không có email nào được gửi.\n\nThông tin chính được trình bày rõ ràng, có khoảng cách giữa các đoạn và dễ đọc trên nhiều kích thước cửa sổ.\n\nĐội ngũ RgMail".into(), html: Some(preview_html()), attachments: vec![Attachment { name: "Ke-hoach.csv".into(), data: "Công việc,Thời gian\r\nHọp nhóm,09:00\r\n".as_bytes().to_vec() }] });
+                        text: "Chào bạn,\n\nĐây là nội dung minh họa để kiểm tra giao diện RgMail. Không có kết nối tới máy chủ và không có email nào được gửi.\n\nThông tin chính được trình bày rõ ràng, có khoảng cách giữa các đoạn và dễ đọc trên nhiều kích thước cửa sổ.\n\nĐội ngũ RgMail".into(), html: Some(preview_html(&h.subject)), attachments: vec![Attachment { name: "Ke-hoach.csv".into(), data: "Công việc,Thời gian\r\nHọp nhóm,09:00\r\n".as_bytes().to_vec() }] });
                 }
                 self.preview_mark(&[uid], false);
             }
@@ -1038,6 +1104,21 @@ impl MailApp {
         self.selected = Some(uid);
         self.body = None;
         self.remote_images = false;
+        self.viewer.invalidate();
+        self.pending_read = Some(MessageTarget { uid, validity });
+        self.start_pending_read();
+    }
+
+    fn start_pending_read(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(MessageTarget { uid, validity }) = self.pending_read.take() else {
+            return;
+        };
+        if self.selected != Some(uid) {
+            return;
+        }
         self.command(Command::Read {
             folder: self.folder.clone(),
             view: self.view_epoch,
@@ -1186,7 +1267,12 @@ impl MailApp {
                         self.settings_error = None;
                     }
                 }
-                Event::Body(rev, view, body) if rev == self.revision && view == self.view_epoch => {
+                Event::Body(rev, view, body)
+                    if rev == self.revision
+                        && view == self.view_epoch
+                        && self.selected == Some(body.uid)
+                        && self.pending_read.is_none() =>
+                {
                     self.body = Some(body)
                 }
                 Event::Marked(rev, view, count)
@@ -1273,14 +1359,43 @@ impl MailApp {
     }
 
     fn sidebar(&mut self, ctx: &egui::Context, compact: bool) {
-        egui::SidePanel::left("sidebar")
-            .exact_width(if compact { 176.0 } else { 208.0 })
-            .resizable(false)
+        let default_width = if compact { 176.0 } else { 208.0 };
+        const COLLAPSED: f32 = 72.0;
+        let mut resize_to = None;
+        let panel = egui::SidePanel::left("sidebar")
+            .default_width(default_width)
+            .width_range(COLLAPSED..=300.0)
+            .resizable(true)
             .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(16.0))
             .show(ctx, |ui| {
+                let width = ui.available_width();
+                ui.set_min_width(width);
+                if width < 140.0 {
+                    if ui
+                        .add_sized([28.0, 32.0], egui::Button::new("▶"))
+                        .on_hover_text("Mở rộng thanh thư mục")
+                        .clicked()
+                    {
+                        resize_to = Some(default_width);
+                    } else if !ctx.input(|i| i.pointer.primary_down())
+                        && width > COLLAPSED - 32.0 + 0.5
+                    {
+                        resize_to = Some(COLLAPSED);
+                    }
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(28.0, 28.0)));
                     ui.label(RichText::new("RgMail").size(20.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized([28.0, 28.0], egui::Button::new("◀"))
+                            .on_hover_text("Thu gọn thanh thư mục")
+                            .clicked()
+                        {
+                            resize_to = Some(COLLAPSED);
+                        }
+                    });
                 });
                 ui.add_space(16.0);
                 if ui
@@ -1375,6 +1490,17 @@ impl MailApp {
                     }
                 });
             });
+        if let Some(width) = resize_to {
+            let mut rect = panel.response.rect;
+            rect.set_width(width);
+            ctx.data_mut(|data| {
+                data.insert_persisted(
+                    egui::Id::new("sidebar"),
+                    egui::containers::panel::PanelState { rect },
+                )
+            });
+            ctx.request_repaint();
+        }
     }
 
     fn inbox_content(&mut self, ui: &mut egui::Ui) {
@@ -1597,10 +1723,10 @@ impl MailApp {
                                     self.selected_uids.remove(&header.uid);
                                 }
                             }
-                            mail_row(ui, header, self.selected == Some(header.uid), !self.busy)
+                            mail_row(ui, header, self.selected == Some(header.uid), true)
                         })
                         .inner;
-                    if r.drag_started() {
+                    if !self.busy && r.drag_started() {
                         r.dnd_set_drag_payload(DragMail {
                             folder: self.folder.clone(),
                             view: self.view_epoch,
@@ -1612,7 +1738,7 @@ impl MailApp {
                             },
                         });
                     }
-                    if r.dragged() {
+                    if !self.busy && r.dragged() {
                         egui::show_tooltip_at_pointer(
                             ui.ctx(),
                             ui.layer_id(),
@@ -2585,11 +2711,11 @@ fn sender_name(from: &str) -> String {
         .unwrap_or_else(|| from.into())
 }
 
-fn preview_html() -> String {
+fn preview_html(subject: &str) -> String {
     html_mail::sanitize(
         r#"<style>.email-title{color:#b91c1c;font-size:23px;font-weight:bold}.note{color:#1d4ed8}table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:10px;text-align:left}th{background:#eaf1ff}</style>
-    <p class="email-title">Kế hoạch cho tuần làm việc mới</p><p>Chào bạn,</p><p>Đây là email minh họa với <b>chữ đậm</b>, <i>chữ nghiêng</i>, <u>gạch chân</u> và <span style="color:#15803d">nội dung màu xanh</span>.</p>
-    <p class="note">Nội dung giữ màu chữ, căn lề và bảng biểu của email HTML.</p><table><tr><th>Công việc</th><th>Thời gian</th></tr><tr><td>Họp nhóm</td><td>09:00 – 10:00</td></tr><tr><td>Rà soát tài liệu</td><td>14:00 – 15:00</td></tr></table><ol><li>Chuẩn bị tài liệu.</li><li>Kiểm tra thông tin trước buổi họp.</li></ol><p style="text-align:right;color:#64748b">Đội ngũ RgMail</p>"#,
+    <p class="email-title">PREVIEW_SUBJECT</p><p>Chào bạn,</p><p>Đây là email minh họa với <b>chữ đậm</b>, <i>chữ nghiêng</i>, <u>gạch chân</u> và <span style="color:#15803d">nội dung màu xanh</span>.</p>
+    <p class="note">Nội dung giữ màu chữ, căn lề và bảng biểu của email HTML.</p><table><tr><th>Công việc</th><th>Thời gian</th></tr><tr><td>Họp nhóm</td><td>09:00 – 10:00</td></tr><tr><td>Rà soát tài liệu</td><td>14:00 – 15:00</td></tr></table><ol><li>Chuẩn bị tài liệu.</li><li>Kiểm tra thông tin trước buổi họp.</li></ol><p style="text-align:right;color:#64748b">Đội ngũ RgMail</p>"#.replace("PREVIEW_SUBJECT", subject).as_str(),
     )
 }
 
@@ -2633,6 +2759,7 @@ impl eframe::App for MailApp {
         }
         self.html_rect = None;
         self.receive();
+        self.start_pending_read();
         self.updater.tick(ctx, !self.preview);
         if !self.preview {
             if let Some(update) = &self.updater.available {
@@ -2734,7 +2861,7 @@ impl eframe::App for MailApp {
             }
         }
         if self.shell.as_ref().is_some_and(|shell| shell.hidden()) {
-            let _ = self.viewer.sync(frame, None);
+            let _ = self.viewer.sync(ctx, frame, None);
             ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
@@ -2825,7 +2952,7 @@ impl eframe::App for MailApp {
                 })
             })
         };
-        if self.viewer.sync(frame, target).is_err() {
+        if self.viewer.sync(ctx, frame, target).is_err() {
             ctx.request_repaint();
         }
         self.download_attachment(ctx, frame);
